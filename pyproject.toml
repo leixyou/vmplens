@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vmplens"
+version = "1.0.0"
+description = "Static & hybrid program analysis framework for VMProtect-protected x86/x64 binaries: five-stage semantic lifting, import-stub resolution, multi-VM bytecode stream devirtualization, C++ VMT reconstruction, and bidirectional cross-references."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["vmprotect", "devirtualization", "program-analysis", "reverse-engineering", "symbolic-execution", "mcp"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Topic :: Software Development :: Disassemblers",
+]
+dependencies = [
+    "lief>=0.14",
+    "capstone>=5.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/leixyou/vmplens"
+Repository = "https://github.com/leixyou/vmplens"
+
+[project.optional-dependencies]
+# frida is only needed to capture runtime dumps; static analysis does not use it.
+dynamic = ["frida>=16"]
+# the MCP server needs the v2 SDK (MCPServer + @mcp.tool).
+mcp = ["mcp>=2.3"]
+
+[project.scripts]
+vmplens = "vmplens.cli:main"
+
+[tool.setuptools]
+packages = ["vmplens"]

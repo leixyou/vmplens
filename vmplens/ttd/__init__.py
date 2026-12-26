@@ -25,9 +25,16 @@ from .runtime_env import (
 )
 from .slicer import backward_slice, ensure_trace_indexed, extract_vm_context, query_ttd_trace
 from .trace_diff import align_trace_timelines, diff_ttd_traces
-from .trace_lifter import lift_ttd_steps_to_vir, lift_ttd_trace_to_pseudo_c
+from .trace_lifter import (
+    TraceEvent,
+    lift_multi_ttd_traces_to_pseudo_c,
+    lift_ttd_steps_to_vir,
+    lift_ttd_trace_to_pseudo_c,
+    merge_ttd_traces_to_vir,
+)
 
 __all__ = [
+    "TraceEvent",
     "align_trace_timelines",
     "audit_hardware_and_driver",
     "backward_slice",
@@ -39,8 +46,10 @@ __all__ = [
     "ensure_trace_indexed",
     "extract_vm_context",
     "inspect_runtime_status",
+    "lift_multi_ttd_traces_to_pseudo_c",
     "lift_ttd_steps_to_vir",
     "lift_ttd_trace_to_pseudo_c",
+    "merge_ttd_traces_to_vir",
     "query_ttd_trace",
     "record_ttd_trace",
     "register_cli_subcommands",
@@ -194,10 +203,31 @@ def register_mcp_tools(mcp_instance: Any) -> list[str]:
         compare_run_path: str | None = None,
         export_vm_context: bool = False,
         out_context_json: str | None = None,
+        lift_multi_trace: bool = False,
+        extra_run_paths: list[str] | None = None,
+        call_indices: list[int] | None = None,
+        pe_path: str | None = None,
+        max_steps: int = 4000,
     ) -> dict[str, Any]:
         """Query ``TTD.Calls``, ``TTD.Memory``, symbol-less internal ``function_rvas`` executions,
-        ``Lifetime`` + ``Exception`` events, multi-position snapshots, or two-trace diffing in a ``.run``
-        trace, or export ``context_data`` JSON at ``position`` compatible with ``vmp_decompile``."""
+        ``Lifetime`` + ``Exception`` events, multi-position snapshots, two-trace diffing, or
+        multi-trace CFG Pseudo-C merging (``lift_multi_trace=True``) in ``.run`` traces, or export
+        ``context_data`` JSON at ``position`` compatible with ``vmp_decompile``."""
+        if lift_multi_trace:
+            all_runs = [run_path, *(extra_run_paths or [])]
+            if compare_run_path and compare_run_path not in all_runs:
+                all_runs.append(compare_run_path)
+            target_rva = function_rvas[0] if function_rvas else None
+            start_pos_list = list(positions) if positions else ([position] if position else None)
+            return lift_multi_ttd_traces_to_pseudo_c(
+                all_runs,
+                function_rva=target_rva,
+                call_indices=call_indices,
+                start_positions=start_pos_list,
+                module_name=module_name,
+                pe_path=pe_path,
+                max_steps=max_steps,
+            )
         if export_vm_context and position:
             ctx_res = extract_vm_context(run_path, position)
             if ctx_res.get("ok") and out_context_json:
@@ -232,14 +262,35 @@ def register_mcp_tools(mcp_instance: Any) -> list[str]:
         image_path: str | None = None,
         max_steps: int = 4000,
         stop_on_return: bool = True,
+        extra_run_paths: list[str] | None = None,
+        call_indices: list[int] | None = None,
+        start_positions: list[str] | None = None,
+        end_positions: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Lift a real WinDbg TTD execution window directly into 6-pass SSA-optimized Pseudo-C.
+        """Lift one or multiple WinDbg TTD execution windows directly into 6-pass SSA-optimized Pseudo-C.
 
         Bypasses Unicorn API/SEH/heap emulation limits by collecting real CPU steps directly from
-        the ``.run`` trace (stepping over external DLLs via ``gu`` while logging concrete args and
-        return values), folding VMP bytecode fetches & VSP/VReg stack shuffles via VMPLens's
-        existing optimizer and codegen.
+        ``.run`` trace(s) (stepping over external DLLs via ``gu`` while logging concrete args and
+        return values). When ``extra_run_paths``, ``call_indices``, or ``start_positions`` are
+        supplied, merges all traces into a unified multi-block CFG with ``PHI`` joins, relational
+        ``if/else`` branches, and loop compaction via ``lift_multi_ttd_traces_to_pseudo_c``.
         """
+        if extra_run_paths or call_indices is not None or start_positions is not None:
+            all_runs = [run_path, *(extra_run_paths or [])]
+            eff_starts = start_positions if start_positions is not None else ([start_position] if start_position else None)
+            eff_ends = end_positions if end_positions is not None else ([end_position] if end_position else None)
+            return lift_multi_ttd_traces_to_pseudo_c(
+                all_runs,
+                function_rva=function_rva,
+                call_indices=call_indices,
+                start_positions=eff_starts,
+                end_positions=eff_ends,
+                module_name=module_name,
+                pe_path=pe_path,
+                image_path=image_path,
+                max_steps=max_steps,
+                stop_on_return=stop_on_return,
+            )
         return lift_ttd_trace_to_pseudo_c(
             run_path,
             start_position=start_position,
@@ -461,18 +512,36 @@ def register_cli_subcommands(subparsers: Any) -> None:
     )
 
     def _cli_run_lift(a: Any) -> int:
-        res = lift_ttd_trace_to_pseudo_c(
-            a.run,
-            start_position=a.start,
-            end_position=a.end,
-            function_rva=a.rva,
-            call_index=a.call_index,
-            module_name=a.module,
-            pe_path=a.pe,
-            image_path=a.image,
-            max_steps=a.max_steps,
-            stop_on_return=not bool(a.no_stop_return),
-        )
+        extra_runs = list(getattr(a, "extra_runs", None) or [])
+        call_indices = getattr(a, "call_indices", None)
+        starts = getattr(a, "starts", None)
+        ends = getattr(a, "ends", None)
+        if extra_runs or call_indices is not None or starts is not None:
+            res = lift_multi_ttd_traces_to_pseudo_c(
+                [a.run, *extra_runs],
+                function_rva=a.rva,
+                call_indices=call_indices,
+                start_positions=starts if starts is not None else ([a.start] if a.start else None),
+                end_positions=ends if ends is not None else ([a.end] if a.end else None),
+                module_name=a.module,
+                pe_path=a.pe,
+                image_path=a.image,
+                max_steps=a.max_steps,
+                stop_on_return=not bool(a.no_stop_return),
+            )
+        else:
+            res = lift_ttd_trace_to_pseudo_c(
+                a.run,
+                start_position=a.start,
+                end_position=a.end,
+                function_rva=a.rva,
+                call_index=a.call_index,
+                module_name=a.module,
+                pe_path=a.pe,
+                image_path=a.image,
+                max_steps=a.max_steps,
+                stop_on_return=not bool(a.no_stop_return),
+            )
         if res.get("ok") and getattr(a, "out_c", None):
             out_p = Path(a.out_c).expanduser().resolve()
             out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -481,12 +550,16 @@ def register_cli_subcommands(subparsers: Any) -> None:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
 
-    sp_l = ttd_sub.add_parser("lift", help="lift a real TTD execution window directly into 6-pass SSA Pseudo-C")
-    sp_l.add_argument("run", help="path to .run TTD trace file")
+    sp_l = ttd_sub.add_parser("lift", help="lift one or multiple real TTD execution windows directly into 6-pass SSA Pseudo-C")
+    sp_l.add_argument("run", help="path to primary .run TTD trace file")
+    sp_l.add_argument("--extra-runs", nargs="+", default=None, help="optional additional .run trace files to merge (e.g. fail.run)")
     sp_l.add_argument("--start", default=None, help="starting Seq:Step position")
+    sp_l.add_argument("--starts", nargs="+", default=None, help="multiple starting Seq:Step positions to merge into one CFG")
     sp_l.add_argument("--end", default=None, help="optional ending Seq:Step position")
+    sp_l.add_argument("--ends", nargs="+", default=None, help="optional ending Seq:Step positions paired with --starts")
     sp_l.add_argument("--rva", default=None, help="optional internal function/VM_ENTER RVA to locate start position")
     sp_l.add_argument("--call-index", type=int, default=0, help="0-based hit index when --rva executes multiple times")
+    sp_l.add_argument("--call-indices", nargs="+", type=int, default=None, help="multiple 0-based hit indices of --rva to merge into one CFG")
     sp_l.add_argument("--module", default=None, help="optional module name (defaults to primary exe)")
     sp_l.add_argument("--pe", default=None, help="optional PE path for immutable code/.vmp* section folding")
     sp_l.add_argument("--image", default=None, help="optional runtime dump image path")

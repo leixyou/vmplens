@@ -860,6 +860,7 @@ def cmd_emulate(args) -> int:
         force_predicates=not args.no_force,
         max_paths=args.max_paths,
         max_insns_per_path=args.max_insns,
+        max_branch_depth=getattr(args, "max_branch_depth", 4),
     )
     if rep.get("error"):
         print(f"error: {rep['error']}")
@@ -1259,6 +1260,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-explore", action="store_true", help="run single concrete seed path only")
     sp.add_argument("--no-force", action="store_true", help="disable VJCC predicate forcing on crypto barriers")
     sp.add_argument("--max-paths", type=int, default=8, help="max concolic/forced paths to explore")
+    sp.add_argument("--max-branch-depth", type=int, default=4, help="max recursive concolic branch depth (default: 4)")
     sp.add_argument("--max-insns", type=int, default=250000, help="max instructions per Unicorn path")
     sp.add_argument("--out", default=None, help="optional JSON output file")
     sp.set_defaults(func=cmd_emulate)

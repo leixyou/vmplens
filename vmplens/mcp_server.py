@@ -946,12 +946,13 @@ def vmp_emulate(
     force_predicates: bool = True,
     max_paths: int = 8,
     max_insns_per_path: int = 250_000,
+    max_branch_depth: int = 4,
 ) -> dict[str, Any]:
-    """Hardened ``Unicorn + Z3`` concolic VM micro-emulator for deep path/register/API analysis (v1.13).
+    """Hardened ``Unicorn + Z3`` concolic VM micro-emulator for deep path/register/API analysis (v1.16).
 
-    Use this when a VMProtect virtualized function needs multi-path branch exploration,
-    ``VJCC`` Predicate Forcing across cryptographic/check barriers, or exact register/API
-    trace inspection (and use ``vmp_decompile`` when you want structured Pseudo-C directly).
+    Use this when a VMProtect virtualized function needs multi-depth recursive branch exploration
+    (``max_branch_depth``), ``VJCC`` Predicate Forcing across cryptographic/check barriers, or exact
+    register/API trace inspection (and use ``vmp_decompile`` when you want structured Pseudo-C directly).
 
     Automatically discovers companion ``modules.json`` (``lab_dir``) and ``context.dmp``
     (``minidump_path``) alongside ``image_path`` when omitted—works immediately without requiring
@@ -960,6 +961,7 @@ def vmp_emulate(
     """
     max_paths = _clamp_int(max_paths, 1, 32, 8)
     max_insns_per_path = _clamp_int(max_insns_per_path, 1_000, 2_000_000, 250_000)
+    max_branch_depth = _clamp_int(max_branch_depth, 1, 16, 4)
     ctx, err = _get_cached_context_checked(pe_path, image_path)
     if err is not None or ctx is None:
         return err or {"error": "image_path is required: VM bodies are zero-raw on disk"}
@@ -977,6 +979,7 @@ def vmp_emulate(
         max_insns_per_path=max_insns_per_path,
         lab_dir=eff_lab,
         ctx=ctx,
+        max_branch_depth=max_branch_depth,
     )
     if isinstance(rep, dict):
         rep["resolved_lab_dir"] = eff_lab

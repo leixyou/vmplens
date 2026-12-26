@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vmplens"
-version = "1.15.0"
+version = "1.16.0"
 description = "Static, concolic & decompilation framework for VMProtect-protected x86/x64 binaries: zero-invasion Win32 runtime dumper, one-click auto pipeline, core-logic triage, callstack LCA & dump diffing, hardened Unicorn+Z3 micro-emulation, 6-pass SSA deobfuscation, structured Pseudo-C, and Keystone native recompilation (.devirt PE for IDA/Ghidra F5)."
 readme = "README.md"
 requires-python = ">=3.10"

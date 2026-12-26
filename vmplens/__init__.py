@@ -12,6 +12,8 @@ core        fingerprinting, entry discovery, chain walking, handler clustering a
             per-sample virtual-conditional-jump idiom learner.
 ir          turns the reachable handler subgraph into a linear IR listing plus aggregate
             statistics (VIP step keys, dispatch registers, successor kinds).
+mba         general SiMBA algebraic Mixed Boolean-Arithmetic simplification engine over
+            8/16/32/64-bit SymExpr DAGs with 12-vector carry soundness guards and Z3 proofs.
 cli         command line front end for all of the above.
 mcp_server  the same capabilities as MCP tools, for agent use (mcp__vmp__*).
 
@@ -21,7 +23,7 @@ analyze`` instead of reaching into ``vmplens.core``.
 
 from __future__ import annotations
 
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 
 from .core import (  # noqa: F401
     AnalysisContext,
@@ -64,9 +66,10 @@ from .core import (  # noqa: F401
     trace_chains,
     validate_runtime_dump,
 )
-from . import codegen, correlate, devirt, diagnostics, dumper, emulate, namer, native_disasm, optimizer, pipeline, semantics, triage, vmt, xrefs  # noqa: F401
+from . import codegen, correlate, devirt, diagnostics, dumper, emulate, mba, namer, native_disasm, optimizer, pipeline, semantics, triage, vmt, xrefs  # noqa: F401
 from .diagnostics import build_diagnostics_report  # noqa: F401
 from .dumper import dump_process  # noqa: F401
+from .mba import prove_mba_equiv_z3, simplify_mba, verify_mba_vectors  # noqa: F401
 from .native_disasm import disasm_native_function  # noqa: F401
 from .pipeline import run_auto_pipeline  # noqa: F401
 
@@ -79,8 +82,10 @@ __all__ = [
     "discover_vm_enters", "dump_process",
     "effective_image_base", "fold_block_register", "infer_vm_registers",
     "learn_vjcc_idiom", "map_vjcc", "measure_coverage", "open_image",
-    "read_block", "resolve_image", "run_auto_pipeline", "section_page_stats", "trace_cfg",
-    "trace_chains", "validate_runtime_dump",
-    "codegen", "correlate", "devirt", "diagnostics", "dumper", "emulate", "namer", "native_disasm",
-    "optimizer", "pipeline", "semantics", "triage", "vmt", "xrefs", "__version__",
+    "prove_mba_equiv_z3", "read_block", "resolve_image", "run_auto_pipeline",
+    "section_page_stats", "simplify_mba", "trace_cfg", "trace_chains",
+    "validate_runtime_dump", "verify_mba_vectors",
+    "codegen", "correlate", "devirt", "diagnostics", "dumper", "emulate", "mba",
+    "namer", "native_disasm", "optimizer", "pipeline", "semantics", "triage", "vmt",
+    "xrefs", "__version__",
 ]

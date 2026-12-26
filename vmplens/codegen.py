@@ -32,6 +32,20 @@ def keystone_available() -> bool:
         return False
 
 
+_BR_COND_JCC_MAP: dict[str, str] = {
+    "==": "je",
+    "!=": "jne",
+    "<u": "jb",
+    "<=u": "jbe",
+    ">u": "ja",
+    ">=u": "jae",
+    "<s": "jl",
+    "<=s": "jle",
+    ">s": "jg",
+    ">=s": "jge",
+}
+
+
 # ---------------------------------------------------------------------------
 # Backend A: Structured Pseudo-C Emitter
 # ---------------------------------------------------------------------------
@@ -255,10 +269,22 @@ def emit_pseudo_c(fn: optimizer.VirFunction) -> str:
             return True
         return False
 
+    def _fmt_cond(lhs_v: Any, op_raw: str, rhs_v: Any, cond_bits: int | None = None) -> str:
+        op = optimizer.normalize_rel_op(op_raw)
+        lhs_s = _fmt_op(lhs_v)
+        rhs_s = _fmt_op(rhs_v)
+        if op in ("<s", "<=s", ">s", ">=s"):
+            w = cond_bits if cond_bits in (8, 16, 32, 64) else fn.word_bits
+            return f"((int{w}_t){lhs_s}) {op[:-1]} ((int{w}_t){rhs_s})"
+        if op in ("<u", "<=u", ">u", ">=u"):
+            return f"{lhs_s} {op[:-1]} {rhs_s}"
+        return f"{lhs_s} {op} {rhs_s}"
+
     def _emit_ast(nodes: list[dict[str, Any]], indent: int) -> None:
         pad = "    " * indent
         for nd in nodes:
             kind = nd["kind"]
+            c_bits = int(nd.get("bits") or fn.word_bits)
             if kind == "block":
                 _maybe_label(nd.get("block_id"))
                 _emit_block_insns(nd["block_id"], indent)
@@ -266,17 +292,17 @@ def emit_pseudo_c(fn: optimizer.VirFunction) -> str:
                 lines.append(f"{pad}goto L_{nd['target']};")
             elif kind == "do_while":
                 _maybe_label(nd.get("block_id"))
-                cond_s = f"{_fmt_op(nd['lhs'])} {nd['op']} {_fmt_op(nd['rhs'])}"
+                cond_s = _fmt_cond(nd["lhs"], nd["op"], nd["rhs"], c_bits)
                 lines.append(f"{pad}do {{")
                 _emit_ast(nd.get("body") or [], indent + 1)
                 lines.append(f"{pad}}} while ({cond_s});")
             elif kind == "while":
                 _maybe_label(nd.get("block_id"))
-                cond_s = f"{_fmt_op(nd['lhs'])} {nd['op']} {_fmt_op(nd['rhs'])}"
+                cond_s = _fmt_cond(nd["lhs"], nd["op"], nd["rhs"], c_bits)
                 hdr_bid = nd.get("header_block_id")
                 if hdr_bid and _block_has_emitted_insns(hdr_bid):
-                    inv_op = "!=" if nd["op"] == "==" else "=="
-                    break_cond = f"{_fmt_op(nd['lhs'])} {inv_op} {_fmt_op(nd['rhs'])}"
+                    inv_op = optimizer.negate_rel_op(nd["op"])
+                    break_cond = _fmt_cond(nd["lhs"], inv_op, nd["rhs"], c_bits)
                     lines.append(f"{pad}while (1) {{")
                     _emit_block_insns(hdr_bid, indent + 1)
                     lines.append(f"{pad}    if ({break_cond}) break;")
@@ -288,7 +314,7 @@ def emit_pseudo_c(fn: optimizer.VirFunction) -> str:
                     lines.append(f"{pad}}}")
             elif kind == "if":
                 _maybe_label(nd.get("block_id"))
-                cond_s = f"{_fmt_op(nd['lhs'])} {nd['op']} {_fmt_op(nd['rhs'])}"
+                cond_s = _fmt_cond(nd["lhs"], nd["op"], nd["rhs"], c_bits)
                 lines.append(f"{pad}if ({cond_s}) {{")
                 _emit_ast(nd["then"], indent + 1)
                 if nd["else"]:
@@ -305,6 +331,13 @@ def emit_pseudo_c(fn: optimizer.VirFunction) -> str:
         for b in fn.blocks:
             lines.append(f"L_{b.block_id}:")
             _emit_block_insns(b.block_id, 1)
+            if b.insns:
+                last_raw = b.insns[-1]
+                if last_raw.op == "BR_COND" and len(last_raw.args) >= 4:
+                    c_s = _fmt_cond(last_raw.args[0], last_raw.subop, last_raw.args[1], last_raw.bits)
+                    lines.append(f"    if ({c_s}) goto L_{last_raw.args[2]}; else goto L_{last_raw.args[3]};")
+                elif last_raw.op == "JMP" and last_raw.args:
+                    lines.append(f"    goto L_{last_raw.args[0]};")
 
     lines.append("}")
     return "\n".join(lines) + "\n"
@@ -605,9 +638,16 @@ def compile_vir_to_native(
             elif ins.op == "BR_COND":
                 _emit_load_op(acc, ins.args[0])
                 _emit_load_op(tmp, ins.args[1])
-                use_32 = is_64 and ins.bits <= 32
-                asm_lines.append(f"cmp {'eax' if use_32 else acc}, {'edx' if use_32 else tmp}")
-                j_mn = "je" if ins.subop == "==" else "jne"
+                if ins.bits == 8:
+                    cmp_l, cmp_r = "al", "dl"
+                elif ins.bits == 16:
+                    cmp_l, cmp_r = "ax", "dx"
+                elif ins.bits <= 32:
+                    cmp_l, cmp_r = "eax", "edx"
+                else:
+                    cmp_l, cmp_r = acc, tmp
+                asm_lines.append(f"cmp {cmp_l}, {cmp_r}")
+                j_mn = _BR_COND_JCC_MAP.get(optimizer.normalize_rel_op(ins.subop), "jne")
                 asm_lines.append(f"{j_mn} L_{ins.args[2]}")
                 asm_lines.append(f"jmp L_{ins.args[3]}")
             elif ins.op == "RET":

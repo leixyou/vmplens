@@ -27,23 +27,106 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 
-from . import core, emulate, semantics
+from . import core, emulate, mba, semantics
 
 
 # ---------------------------------------------------------------------------
-# Core SSA Virtual IR Data Model
+# Core SSA Virtual IR Data Model & Canonical Relational Operators
 # ---------------------------------------------------------------------------
 Operand = int | str  # `int` for immediate constant, `str` for SSA / entry variable name
+
+RELATIONAL_OPS: frozenset[str] = frozenset({
+    "==", "!=", "<u", "<=u", ">u", ">=u", "<s", "<=s", ">s", ">=s",
+})
+
+_REL_OP_NORMALIZE: dict[str, str] = {
+    "==": "==",
+    "!=": "!=",
+    "<u": "<u",
+    "<=u": "<=u",
+    ">u": ">u",
+    ">=u": ">=u",
+    "<s": "<s",
+    "<=s": "<=s",
+    ">s": ">s",
+    ">=s": ">=s",
+    "<": "<u",
+    "<=": "<=u",
+    ">": ">u",
+    ">=": ">=u",
+}
+
+RELATIONAL_NEGATE: dict[str, str] = {
+    "==": "!=",
+    "!=": "==",
+    "<u": ">=u",
+    ">=u": "<u",
+    "<=u": ">u",
+    ">u": "<=u",
+    "<s": ">=s",
+    ">=s": "<s",
+    "<=s": ">s",
+    ">s": "<=s",
+}
+
+
+def normalize_rel_op(op: str) -> str:
+    """Normalize a relational comparison operator into one of the 10 canonical ``BR_COND`` subops."""
+    s = op.strip()
+    return _REL_OP_NORMALIZE.get(s, s)
+
+
+def negate_rel_op(op: str) -> str:
+    """Return the exact logical negation of a relational comparison operator."""
+    norm = normalize_rel_op(op)
+    return RELATIONAL_NEGATE.get(norm, "!=" if norm == "==" else "==")
+
+
+def eval_rel_op_const(subop: str, lhs: int, rhs: int, bits: int) -> bool:
+    """Evaluate a canonical relational operator on two ``bits``-bit integer constants."""
+    op = normalize_rel_op(subop)
+    w = max(1, int(bits))
+    mask = (1 << w) - 1
+    sign_bit = 1 << (w - 1)
+    lu = lhs & mask
+    ru = rhs & mask
+    ls = (lu - (1 << w)) if (lu & sign_bit) else lu
+    rs = (ru - (1 << w)) if (ru & sign_bit) else ru
+    if op == "==":
+        return lu == ru
+    if op == "!=":
+        return lu != ru
+    if op == "<u":
+        return lu < ru
+    if op == "<=u":
+        return lu <= ru
+    if op == ">u":
+        return lu > ru
+    if op == ">=u":
+        return lu >= ru
+    if op == "<s":
+        return ls < rs
+    if op == "<=s":
+        return ls <= rs
+    if op == ">s":
+        return ls > rs
+    if op == ">=s":
+        return ls >= rs
+    return lu != ru
 
 
 @dataclass
 class VirInsn:
     op: str          # ASSIGN, BINOP, UNOP, LOAD, STORE, CALL_EXT, CALL_VMT, PHI, BR_COND, JMP, RET
     dst: str | None = None
-    subop: str = ""  # +, -, ^, &, |, <<, >>, ==, !=, ~, neg
+    subop: str = ""  # +, -, *, ^, &, |, <<, >>, ==, !=, <u, <=u, >u, >=u, <s, <=s, >s, >=s, ~, neg
     args: list[Any] = field(default_factory=list)
     bits: int = 32
     comment: str = ""
+
+    def __post_init__(self) -> None:
+        if self.op == "BR_COND" and self.subop in _REL_OP_NORMALIZE:
+            self.subop = _REL_OP_NORMALIZE[self.subop]
 
     def uses(self) -> set[str]:
         out: set[str] = set()
@@ -100,7 +183,7 @@ class VirInsn:
             pairs = ", ".join(f"{b}:{_fmt(v)}" for b, v in self.args)
             return f"{self.dst} = phi({pairs}){cmt}"
         if self.op == "BR_COND":
-            return f"if ({_fmt(self.args[0])} {self.subop} {_fmt(self.args[1])}) goto {self.args[2]} else goto {self.args[3]}{cmt}"
+            return f"if ({_fmt(self.args[0])} {normalize_rel_op(self.subop)} {_fmt(self.args[1])}) goto {self.args[2]} else goto {self.args[3]}{cmt}"
         if self.op == "JMP":
             return f"goto {self.args[0]}{cmt}"
         if self.op == "RET":
@@ -510,14 +593,8 @@ def _simplify_mba_once(expr: semantics.SymExpr) -> semantics.SymExpr:
 
 
 def simplify_mba_and_universal(expr: semantics.SymExpr) -> semantics.SymExpr:
-    """Apply ``semantics.simplify_sym`` plus MBA identities to a bounded 3-round fixed point."""
-    cur = expr
-    for _ in range(3):
-        nxt = _simplify_mba_once(cur)
-        if nxt == cur:
-            break
-        cur = nxt
-    return cur
+    """Simplify ``expr`` using ``semantics.simplify_sym`` universal gate laws and SiMBA."""
+    return mba.simplify_mba(expr)
 
 
 # ---------------------------------------------------------------------------
@@ -551,9 +628,72 @@ def _split_top_level_args(text: str) -> list[str]:
 _VREG_LHS_RE = re.compile(r"^VREG\[(0x[0-9a-fA-F]+)(?:\s*\(([^)]+)\))?\]\s*=\s*(.+)$")
 _MEM_LHS_RE = re.compile(r"^Mem(8|16|32|64)\[(.+)\]\s*=\s*(.+)$")
 _RET_RE = re.compile(r"^return\s+(?:[er]?ax=)?(.+)$")
-_IF_GOTO_RE = re.compile(r"^if\s+\((.+)\)\s*(==|!=)\s*(0x[0-9a-fA-F]+|\d+)\s+goto\s+(\S+)\s+else\s+goto\s+(\S+)$")
+_IF_GOTO_RE = re.compile(
+    r"^if\s+\((.+)\)\s*(<=u|>=u|<u|>u|<=s|>=s|<s|>s|==|!=|<=|>=|<|>)\s*(.+)\s+goto\s+(\S+)\s+else\s+goto\s+(\S+)$"
+)
+_IF_GOTO_TAIL_RE = re.compile(r"^if\s*(\(.+?)\s+goto\s+(\S+)\s+else\s+goto\s+(\S+)$")
+_REL_OP_PREFIX_RE = re.compile(r"^(<=u|>=u|<u|>u|<=s|>=s|<s|>s|==|!=|<=|>=|<(?![=<])|>(?![=>]))\s*(.+)$")
 _CALL_EXT_RE = re.compile(r"^(?:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*)?call\s+([^\(]+)\((.*)\)$")
 _CALL_VMT_RE = re.compile(r"^(?:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*)?call_vmt\((.*)\)$")
+
+
+def _parse_if_goto(st: str) -> tuple[str, str, str, str, str] | None:
+    """Parse ``if (<lhs>) <rel_op> <rhs> goto <t_bid> else goto <f_bid>`` with balanced brackets.
+
+    Supports arbitrary nested parentheses, ``Mem[...]``, and shift operators (``<<`` / ``>>``)
+    in both ``<lhs>`` and ``<rhs>``, as well as ``if (<lhs> <rel_op> <rhs>) goto ...``.
+    """
+    m_tail = _IF_GOTO_TAIL_RE.match(st.strip())
+    if not m_tail:
+        return None
+    cond_part, t_bid, f_bid = m_tail.group(1).strip(), m_tail.group(2), m_tail.group(3)
+    if not cond_part.startswith("("):
+        return None
+
+    # Find matching closing `)` for the opening `(` at index 0
+    depth = 0
+    close_idx = -1
+    for i, ch in enumerate(cond_part):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+            if depth == 0:
+                close_idx = i
+                break
+    if close_idx <= 0:
+        return None
+
+    lhs_inner = cond_part[1:close_idx].strip()
+    rest = cond_part[close_idx + 1 :].strip()
+    if rest:
+        m_op = _REL_OP_PREFIX_RE.match(rest)
+        if not m_op:
+            return None
+        op_norm = normalize_rel_op(m_op.group(1))
+        rhs_txt = m_op.group(2).strip()
+        if not lhs_inner or not rhs_txt:
+            return None
+        return (lhs_inner, op_norm, rhs_txt, t_bid, f_bid)
+
+    # Fallback: `if (<lhs> <op> <rhs>) goto ...` — scan `lhs_inner` at top-level depth 0
+    d_in = 0
+    for i, ch in enumerate(lhs_inner):
+        if ch in "([":
+            d_in += 1
+        elif ch in ")]":
+            d_in = max(0, d_in - 1)
+        elif d_in == 0:
+            # Skip second char of `<<` or `>>`
+            if ch in "<>" and i > 0 and lhs_inner[i - 1] == ch:
+                continue
+            m_in = _REL_OP_PREFIX_RE.match(lhs_inner[i:])
+            if m_in:
+                l_sub = lhs_inner[:i].strip()
+                r_sub = m_in.group(2).strip()
+                if l_sub and r_sub:
+                    return (l_sub, normalize_rel_op(m_in.group(1)), r_sub, t_bid, f_bid)
+    return None
 
 
 class _BlockBuilder:
@@ -562,61 +702,81 @@ class _BlockBuilder:
         self._cnt = temp_counter
         self.insns: list[VirInsn] = []
         self.cse: dict[tuple[Any, ...], str] = {}
+        self.sym_memo: dict[int, Operand] = {}
 
     def new_tmp(self) -> str:
         self._cnt[0] += 1
         return f"t{self._cnt[0]}"
 
     def lower_sym(self, expr: semantics.SymExpr) -> Operand:
-        expr = simplify_mba_and_universal(expr)
+        simp = simplify_mba_and_universal(expr)
+        return self._lower_simplified(simp)
+
+    def _lower_simplified(self, expr: semantics.SymExpr) -> Operand:
         if isinstance(expr, semantics.SymConst):
             mask = (1 << expr.bits) - 1
             return expr.val & mask
         if isinstance(expr, semantics.SymVar):
             return expr.name.lower()
+        eid = id(expr)
+        if eid in self.sym_memo:
+            return self.sym_memo[eid]
         if isinstance(expr, semantics.SymSlice):
-            sub_op = self.lower_sym(expr.expr)
+            sub_op = self._lower_simplified(expr.expr)
             w = expr.hi - expr.lo + 1
             mask = (1 << w) - 1
             if expr.lo > 0:
                 shifted = self.emit_binop(">>", sub_op, expr.lo, self.word_bits)
-                return self.emit_binop("&", shifted, mask, self.word_bits)
-            return self.emit_binop("&", sub_op, mask, self.word_bits)
+                res = self.emit_binop("&", shifted, mask, self.word_bits)
+            else:
+                res = self.emit_binop("&", sub_op, mask, self.word_bits)
+            self.sym_memo[eid] = res
+            return res
         if isinstance(expr, semantics.SymConcat):
-            hi_op = self.lower_sym(expr.hi_expr)
-            lo_op = self.lower_sym(expr.lo_expr)
+            hi_op = self._lower_simplified(expr.hi_expr)
+            lo_op = self._lower_simplified(expr.lo_expr)
             lo_w = expr.lo_expr.bits
             # Guard 32-bit/word-width shifts: if `lo_w >= target_bits`, `hi` shifts completely out!
             target_bits = min(expr.bits, self.word_bits)
             if lo_w >= target_bits or hi_op == 0:
+                self.sym_memo[eid] = lo_op
                 return lo_op
             sh_hi = self.emit_binop("<<", hi_op, lo_w, target_bits)
             lo_masked = self.emit_binop("&", lo_op, (1 << lo_w) - 1, target_bits)
-            return self.emit_binop("|", sh_hi, lo_masked, target_bits)
+            res = self.emit_binop("|", sh_hi, lo_masked, target_bits)
+            self.sym_memo[eid] = res
+            return res
         if isinstance(expr, semantics.SymMem):
-            addr_op = self.lower_sym(expr.addr)
+            addr_op = self._lower_simplified(expr.addr)
             dst = self.new_tmp()
             self.insns.append(VirInsn("LOAD", dst=dst, args=[addr_op], bits=expr.bits))
+            self.sym_memo[eid] = dst
             return dst
         if isinstance(expr, semantics.SymUnary):
-            sub_op = self.lower_sym(expr.operand)
+            sub_op = self._lower_simplified(expr.operand)
             uop = "neg" if expr.op == "-" else "~"
             key = ("UNOP", uop, sub_op, expr.bits)
             if key in self.cse:
-                return self.cse[key]
+                res = self.cse[key]
+                self.sym_memo[eid] = res
+                return res
             dst = self.new_tmp()
             self.insns.append(VirInsn("UNOP", dst=dst, subop=uop, args=[sub_op], bits=expr.bits))
             self.cse[key] = dst
+            self.sym_memo[eid] = dst
             return dst
         if isinstance(expr, semantics.SymBin):
-            l_op = self.lower_sym(expr.left)
-            r_op = self.lower_sym(expr.right)
+            l_op = self._lower_simplified(expr.left)
+            r_op = self._lower_simplified(expr.right)
             key = ("BINOP", expr.op, l_op, r_op, expr.bits)
             if key in self.cse:
-                return self.cse[key]
+                res = self.cse[key]
+                self.sym_memo[eid] = res
+                return res
             dst = self.new_tmp()
             self.insns.append(VirInsn("BINOP", dst=dst, subop=expr.op, args=[l_op, r_op], bits=expr.bits))
             self.cse[key] = dst
+            self.sym_memo[eid] = dst
             return dst
         return 0
 
@@ -752,15 +912,16 @@ def lift_to_vir(report: dict[str, Any], func_name: str | None = None) -> VirFunc
                     bb.insns.append(VirInsn("CALL_VMT", dst=ret_t, args=[this_op, slot_op], bits=word_bits))
                     continue
 
-            m_if = _IF_GOTO_RE.match(st)
-            if m_if:
-                cond_sym = simplify_mba_and_universal(parse_expr_to_sym(m_if.group(1), word_bits, arch))
-                cmp_op = m_if.group(2)
-                rhs_v = int(m_if.group(3), 0)
-                t_bid, f_bid = m_if.group(4), m_if.group(5)
-                # Canonicalize `(A - C) == 0` -> `A == C`!
+            parsed_if = _parse_if_goto(st)
+            if parsed_if is not None:
+                lhs_txt, cmp_op, rhs_txt, t_bid, f_bid = parsed_if
+                cond_sym = simplify_mba_and_universal(parse_expr_to_sym(lhs_txt, word_bits, arch))
+                rhs_sym = simplify_mba_and_universal(parse_expr_to_sym(rhs_txt, word_bits, arch))
+                # Canonicalize `(A - B) == 0` / `(A ^ B) == 0` -> `A == B` ONLY for equality/inequality!
                 if (
-                    rhs_v == 0
+                    cmp_op in ("==", "!=")
+                    and isinstance(rhs_sym, semantics.SymConst)
+                    and rhs_sym.val == 0
                     and isinstance(cond_sym, semantics.SymBin)
                     and cond_sym.op in ("-", "^")
                 ):
@@ -769,7 +930,8 @@ def lift_to_vir(report: dict[str, Any], func_name: str | None = None) -> VirFunc
                     bb.insns.append(VirInsn("BR_COND", dst=None, subop=cmp_op, args=[lhs_op, rhs_op, t_bid, f_bid], bits=word_bits))
                 else:
                     lhs_op = bb.lower_sym(cond_sym)
-                    bb.insns.append(VirInsn("BR_COND", dst=None, subop=cmp_op, args=[lhs_op, rhs_v, t_bid, f_bid], bits=word_bits))
+                    rhs_op = bb.lower_sym(rhs_sym)
+                    bb.insns.append(VirInsn("BR_COND", dst=None, subop=cmp_op, args=[lhs_op, rhs_op, t_bid, f_bid], bits=word_bits))
                 has_terminator = True
                 break
 
@@ -1109,16 +1271,23 @@ def _pass2_fold_universal_and_mba(fn: VirFunction) -> None:
                 if ins.dst:
                     env_sym[ins.dst] = semantics.SymVar(ins.dst, ins.bits)
             elif ins.op == "BR_COND":
+                norm_op = normalize_rel_op(ins.subop)
                 lhs_s = simplify_mba_and_universal(_op_to_sym(ins.args[0], ins.bits))
                 rhs_s = simplify_mba_and_universal(_op_to_sym(ins.args[1], ins.bits))
-                if isinstance(rhs_s, semantics.SymConst) and rhs_s.val == 0 and isinstance(lhs_s, semantics.SymBin) and lhs_s.op in ("-", "^"):
+                if (
+                    norm_op in ("==", "!=")
+                    and isinstance(rhs_s, semantics.SymConst)
+                    and rhs_s.val == 0
+                    and isinstance(lhs_s, semantics.SymBin)
+                    and lhs_s.op in ("-", "^")
+                ):
                     l_op = bb.lower_sym(lhs_s.left)
                     r_op = bb.lower_sym(lhs_s.right)
                 else:
                     l_op = bb.lower_sym(lhs_s)
                     r_op = bb.lower_sym(rhs_s)
                 _flush_bb()
-                new_insns.append(VirInsn("BR_COND", dst=None, subop=ins.subop, args=[l_op, r_op, ins.args[2], ins.args[3]], bits=ins.bits))
+                new_insns.append(VirInsn("BR_COND", dst=None, subop=norm_op, args=[l_op, r_op, ins.args[2], ins.args[3]], bits=ins.bits))
             elif ins.op == "RET":
                 r_op = bb.lower_sym(simplify_mba_and_universal(_op_to_sym(ins.args[0], ins.bits))) if ins.args else 0
                 _flush_bb()
@@ -1199,12 +1368,20 @@ def _pass3_sccp_constant_fold(fn: VirFunction) -> None:
                         ins.args = na
                         changed = True
                 elif ins.op == "BR_COND":
+                    norm_op = normalize_rel_op(ins.subop)
+                    if norm_op != ins.subop:
+                        ins.subop = norm_op
+                        changed = True
                     l_v, r_v = _subst(ins.args[0]), _subst(ins.args[1])
                     if [l_v, r_v] != ins.args[:2]:
                         ins.args[0], ins.args[1] = l_v, r_v
                         changed = True
+                    cond_ok: bool | None = None
                     if isinstance(l_v, int) and isinstance(r_v, int):
-                        cond_ok = (l_v == r_v) if ins.subop == "==" else (l_v != r_v)
+                        cond_ok = eval_rel_op_const(ins.subop, l_v, r_v, ins.bits)
+                    elif isinstance(l_v, str) and l_v == r_v:
+                        cond_ok = ins.subop in ("==", "<=u", ">=u", "<=s", ">=s")
+                    if cond_ok is not None:
                         chosen = str(ins.args[2] if cond_ok else ins.args[3])
                         dropped = str(ins.args[3] if cond_ok else ins.args[2])
                         ins.op = "JMP"
@@ -1615,7 +1792,8 @@ def _pass6_structure_control_flow(fn: VirFunction) -> None:
                 else:
                     body_id, exit_id = (t_id, f_id) if order_idx.get(t_id, 999) <= order_idx.get(f_id, 999) else (f_id, t_id)
 
-                loop_op = ("!=" if last.subop == "==" else "==") if body_id == f_id else last.subop
+                norm_subop = normalize_rel_op(last.subop)
+                loop_op = negate_rel_op(norm_subop) if body_id == f_id else norm_subop
                 cond_s = f"{last.args[0]} {loop_op} {last.args[1]}"
 
                 if body_id == cur:
@@ -1627,6 +1805,7 @@ def _pass6_structure_control_flow(fn: VirFunction) -> None:
                         "lhs": last.args[0],
                         "op": loop_op,
                         "rhs": last.args[1],
+                        "bits": last.bits,
                         "body": [{"kind": "block", "block_id": cur}] if body_insns else [],
                     })
                 else:
@@ -1639,6 +1818,7 @@ def _pass6_structure_control_flow(fn: VirFunction) -> None:
                         "lhs": last.args[0],
                         "op": loop_op,
                         "rhs": last.args[1],
+                        "bits": last.bits,
                         "body": loop_body,
                     })
                 cur = exit_id
@@ -1667,8 +1847,9 @@ def _pass6_structure_control_flow(fn: VirFunction) -> None:
                     "kind": "if",
                     "block_id": cur if not body_insns else None,
                     "lhs": last.args[0],
-                    "op": last.subop,
+                    "op": normalize_rel_op(last.subop),
                     "rhs": last.args[1],
+                    "bits": last.bits,
                     "then": then_ast,
                     "else": else_ast,
                 })
@@ -1687,6 +1868,7 @@ def optimize_vir(fn: VirFunction) -> VirFunction:
     _pass2_fold_universal_and_mba(fn)
     _pass3_sccp_constant_fold(fn)
     _pass4_forward_memory_stores(fn)
+    _pass2_fold_universal_and_mba(fn)
     _pass3_sccp_constant_fold(fn)
     _pass5_eliminate_dead_code(fn)
     _pass6_structure_control_flow(fn)

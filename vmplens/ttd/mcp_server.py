@@ -42,13 +42,24 @@ except Exception:  # pragma: no cover - optional `mcp` extra
             raise RuntimeError("Optional dependency 'mcp>=2.3' is required to run stdio MCP server.")
 
 if __package__:
-    from . import audit_hardware_and_driver, bootstrap_ttd_runtime, inspect_runtime_status, register_mcp_tools
-else:  # pragma: no cover
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from vmplens.ttd import (  # type: ignore[no-redef]
+    from . import (
+        TraceEvent,
         audit_hardware_and_driver,
         bootstrap_ttd_runtime,
         inspect_runtime_status,
+        lift_multi_ttd_traces_to_pseudo_c,
+        merge_ttd_traces_to_vir,
+        register_mcp_tools,
+    )
+else:  # pragma: no cover
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from vmplens.ttd import (  # type: ignore[no-redef]
+        TraceEvent,
+        audit_hardware_and_driver,
+        bootstrap_ttd_runtime,
+        inspect_runtime_status,
+        lift_multi_ttd_traces_to_pseudo_c,
+        merge_ttd_traces_to_vir,
         register_mcp_tools,
     )
 
@@ -64,7 +75,8 @@ mcp = MCPServer(
         "with zero memory modification; (3) ttd_diff_traces on Pass-vs-Fail .run pairs to automatically locate "
         "the first divergent branch and live pointer-memory byte diffs; (4) ttd_backward_slice to trace values "
         "backwards across CRT, arithmetic ops, controlling branches, and VMProtect VSP/VReg handlers; "
-        "(5) ttd_lift_to_pseudo_c to lift real TTD execution slices straight into 6-pass SSA Pseudo-C."
+        "(5) ttd_lift_to_pseudo_c (or ttd_query_and_context with lift_multi_trace=True) to lift single or multiple "
+        "TTD execution slices (extra_run_paths / call_indices) into loop-compacted, multi-block 6-pass SSA Pseudo-C."
     ),
 )
 
@@ -79,6 +91,27 @@ def _selftest() -> int:
         "ttd_mcp_registered_tools",
         len(reg_tools) == 7 and set(_REGISTERED).issubset(reg_names),
         f"registered={len(reg_tools)} ({sorted(reg_names)})",
+    ))
+
+    # Synthetic 2-trace CFG merge selftest (`cmp ecx, 0x2A; jb fail`)
+    tr_pass = [
+        TraceEvent(kind="insn", pos="10:1", ip=0x401000, raw_bytes=bytes.fromhex("83f92a"), regs={"ecx": 0x30, "esp": 0x19FF00}, regs_after={"ecx": 0x30, "esp": 0x19FF00}),
+        TraceEvent(kind="insn", pos="10:2", ip=0x401003, raw_bytes=bytes.fromhex("7207"), regs={"ecx": 0x30, "esp": 0x19FF00}, regs_after={"ecx": 0x30, "esp": 0x19FF00}),
+        TraceEvent(kind="insn", pos="10:3", ip=0x401005, raw_bytes=bytes.fromhex("b801000000"), regs={"ecx": 0x30, "esp": 0x19FF00}, regs_after={"eax": 1, "ecx": 0x30, "esp": 0x19FF00}),
+        TraceEvent(kind="insn", pos="10:4", ip=0x40100A, raw_bytes=bytes.fromhex("eb05"), regs={"eax": 1, "ecx": 0x30, "esp": 0x19FF00}, regs_after={"eax": 1, "ecx": 0x30, "esp": 0x19FF00}),
+        TraceEvent(kind="insn", pos="10:5", ip=0x401011, raw_bytes=bytes.fromhex("c3"), regs={"eax": 1, "ecx": 0x30, "esp": 0x19FF00}, regs_after={"eax": 1, "ecx": 0x30, "esp": 0x19FF04}),
+    ]
+    tr_fail = [
+        TraceEvent(kind="insn", pos="20:1", ip=0x401000, raw_bytes=bytes.fromhex("83f92a"), regs={"ecx": 0x10, "esp": 0x19FF00}, regs_after={"ecx": 0x10, "esp": 0x19FF00}),
+        TraceEvent(kind="insn", pos="20:2", ip=0x401003, raw_bytes=bytes.fromhex("7207"), regs={"ecx": 0x10, "esp": 0x19FF00}, regs_after={"ecx": 0x10, "esp": 0x19FF00}),
+        TraceEvent(kind="insn", pos="20:3", ip=0x40100C, raw_bytes=bytes.fromhex("b800000000"), regs={"ecx": 0x10, "esp": 0x19FF00}, regs_after={"eax": 0, "ecx": 0x10, "esp": 0x19FF00}),
+        TraceEvent(kind="insn", pos="20:4", ip=0x401011, raw_bytes=bytes.fromhex("c3"), regs={"eax": 0, "ecx": 0x10, "esp": 0x19FF00}, regs_after={"eax": 0, "ecx": 0x10, "esp": 0x19FF04}),
+    ]
+    fn_m, meta_m = merge_ttd_traces_to_vir([tr_pass, tr_fail], module_base=0x400000, module_size=0x10000, entry_rva=0x1000)
+    checks.append((
+        "ttd_multitrace_cfg_merge",
+        fn_m.fidelity == "ttd_multi_trace_cfg" and meta_m["multi_arm_branches"] == 1 and callable(lift_multi_ttd_traces_to_pseudo_c),
+        f"blocks={len(fn_m.blocks)} branches={meta_m['multi_arm_branches']} fidelity={fn_m.fidelity}",
     ))
 
     st = inspect_runtime_status()

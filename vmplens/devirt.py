@@ -114,6 +114,10 @@ class _VmExecState:
     df_flag: bool = False
     last_symbolic_alu: semantics.SymExpr | None = None
     flag_origins: dict[str, semantics.SymExpr] = field(default_factory=dict)
+    flag_origins_detail: dict[str, dict[str, Any]] = field(default_factory=dict)
+    last_flag_info: dict[str, Any] | None = None
+    cf_val: int | None = None
+    cf_ast: semantics.SymExpr | None = None
     stack_range: tuple[int, int] = (0x60000, 0x180000)
 
     def clone(self) -> _VmExecState:
@@ -130,6 +134,10 @@ class _VmExecState:
             df_flag=self.df_flag,
             last_symbolic_alu=self.last_symbolic_alu,
             flag_origins=dict(self.flag_origins),
+            flag_origins_detail=dict(self.flag_origins_detail),
+            last_flag_info=dict(self.last_flag_info) if self.last_flag_info is not None else None,
+            cf_val=self.cf_val,
+            cf_ast=self.cf_ast,
             stack_range=self.stack_range,
         )
 
@@ -231,17 +239,20 @@ def _is_stack_addr(
 
 def _cap_sym_expr(
     expr: semantics.SymExpr,
-    max_depth: int = 10,
-    max_nodes: int = 80,
+    max_depth: int = 32,
+    max_nodes: int = 512,
 ) -> semantics.SymExpr:
-    """Bound symbolic AST depth/node count to prevent exponential O(2^n) blowup."""
+    """Simplify first, then bound symbolic AST depth/node count to prevent exponential O(2^n) blowup."""
+    simp = semantics.simplify_sym(expr)
     cnt = [0]
+    was_capped = [False]
 
     def _walk(e: semantics.SymExpr, d: int) -> semantics.SymExpr:
         cnt[0] += 1
         if d <= 0 or cnt[0] > max_nodes:
             if isinstance(e, (semantics.SymConst, semantics.SymVar)):
                 return e
+            was_capped[0] = True
             return semantics.SymVar(f"opaque_{cnt[0]:03d}", e.bits)
         if isinstance(e, (semantics.SymConst, semantics.SymVar)):
             return e
@@ -257,7 +268,8 @@ def _cap_sym_expr(
             return semantics.SymMem(_walk(e.addr, d - 1), e.bits)
         return e
 
-    return _walk(expr, max_depth)
+    res = _walk(simp, max_depth)
+    return res if was_capped[0] else simp
 
 
 def _fit_sym_width(expr: semantics.SymExpr, target_bits: int, sign_extend: bool = False) -> semantics.SymExpr:
@@ -566,23 +578,741 @@ def _try_resolve_two_way_stack_load(
         return None
 
     # Build exact 2-valued MUX AST: when ptr_ast == a0 -> c0, when ptr_ast == a1 -> c1
-    diff = (a1 - a0) & ((1 << ptr_ast.bits) - 1)
-    delta_ast = semantics.SymBin("-", ptr_ast, semantics.SymConst(a0, ptr_ast.bits), ptr_ast.bits)
-    if diff in (1, 2, 4, 8):
-        sh = {1: 0, 2: 1, 4: 2, 8: 3}[diff]
+    mask_ptr = (1 << ptr_ast.bits) - 1
+    diff = (a1 - a0) & mask_ptr
+    neg_diff = (a0 - a1) & mask_ptr
+    base_a, val_lo, val_hi, step_d = (a0, c0, c1, diff)
+    if diff not in (1, 2, 4, 8) and neg_diff in (1, 2, 4, 8):
+        base_a, val_lo, val_hi, step_d = (a1, c1, c0, neg_diff)
+    if step_d in (1, 2, 4, 8):
+        delta_ast = semantics.SymBin("-", ptr_ast, semantics.SymConst(base_a, ptr_ast.bits), ptr_ast.bits)
+        sh = {1: 0, 2: 1, 4: 2, 8: 3}[step_d]
         bit_ast = delta_ast if sh == 0 else semantics.SymBin(">>", delta_ast, semantics.SymConst(sh, ptr_ast.bits), ptr_ast.bits)
         bit_1 = _fit_sym_width(semantics.SymBin("&", bit_ast, semantics.SymConst(1, ptr_ast.bits), ptr_ast.bits), w_bits)
         mask_ast = semantics.SymBin("-", semantics.SymConst(0, w_bits), bit_1, w_bits)
         mux = semantics.simplify_sym(
             semantics.SymBin(
                 "|",
-                semantics.SymBin("&", semantics.SymUnary("~", mask_ast, w_bits), semantics.SymConst(c0, w_bits), w_bits),
-                semantics.SymBin("&", mask_ast, semantics.SymConst(c1, w_bits), w_bits),
+                semantics.SymBin("&", semantics.SymUnary("~", mask_ast, w_bits), semantics.SymConst(val_lo, w_bits), w_bits),
+                semantics.SymBin("&", mask_ast, semantics.SymConst(val_hi, w_bits), w_bits),
                 w_bits,
             )
         )
-        return (c0, c1, mux)
+        return (val_lo, val_hi, mux)
     return None
+
+
+# ---------------------------------------------------------------------------
+# P0: Full x86/x64 EFLAGS (CF/ZF/SF/OF) Relational Recovery & Z3 Solver
+# ---------------------------------------------------------------------------
+_EFLAGS_CF = 0x001
+_EFLAGS_ZF = 0x040
+_EFLAGS_SF = 0x080
+_EFLAGS_OF = 0x800
+
+CANONICAL_REL_OPS: tuple[str, ...] = ("==", "!=", "<u", "<=u", ">u", ">=u", "<s", "<=s", ">s", ">=s")
+
+_INVERT_REL_OP: dict[str, str] = {
+    "==": "!=",
+    "!=": "==",
+    "<u": ">=u",
+    ">=u": "<u",
+    "<=u": ">u",
+    ">u": "<=u",
+    "<s": ">=s",
+    ">=s": "<s",
+    "<=s": ">s",
+    ">s": "<=s",
+}
+
+# 5 canonical logical comparison regimes (with `ult_sgt` and `ugt_slt` tested across both
+# `OF=0` and `OF=1` silicon realizations so `SF ^ OF` signed comparisons are 100% sound):
+# Columns: (eq, ult_slt, ult_sgt_no_of, ult_sgt_of, ugt_slt_no_of, ugt_slt_of, ugt_sgt)
+_CMP_REL_TRUTH_TABLES: dict[tuple[bool, ...], str] = {
+    (True,  False, False, False, False, False, False): "==",
+    (False, True,  True,  True,  True,  True,  True):  "!=",
+    (False, True,  True,  True,  False, False, False): "<u",
+    (True,  False, False, False, True,  True,  True):  ">=u",
+    (True,  True,  True,  True,  False, False, False): "<=u",
+    (False, False, False, False, True,  True,  True):  ">u",
+    (False, True,  False, False, True,  True,  False): "<s",
+    (True,  False, True,  True,  False, False, True):  ">=s",
+    (True,  True,  False, False, True,  True,  False): "<=s",
+    (False, False, True,  True,  False, False, True):  ">s",
+}
+
+# Direct 5-regime truth table (eq, ult_slt, ult_sgt, ugt_slt, ugt_sgt) for pure 5-point checks
+_CMP_5REGIME_EFLAGS: tuple[tuple[str, int], ...] = (
+    ("eq",      _EFLAGS_ZF),                            # ZF=1, CF=0, SF=0, OF=0
+    ("ult_slt", _EFLAGS_CF | _EFLAGS_SF),               # ZF=0, CF=1, SF=1, OF=0
+    ("ult_sgt", _EFLAGS_CF | _EFLAGS_SF | _EFLAGS_OF),  # ZF=0, CF=1, SF=1, OF=1 (SF == OF)
+    ("ugt_slt", _EFLAGS_OF),                            # ZF=0, CF=0, SF=0, OF=1 (SF != OF)
+    ("ugt_sgt", 0x000),                                 # ZF=0, CF=0, SF=0, OF=0
+)
+
+_LOGIC_EFLAGS_STATES: tuple[tuple[str, int], ...] = (
+    ("eq",  _EFLAGS_ZF),  # expr == 0: ZF=1, CF=0, SF=0, OF=0
+    ("slt", _EFLAGS_SF),  # expr <s 0: ZF=0, CF=0, SF=1, OF=0
+    ("sgt", 0x000),       # expr >s 0: ZF=0, CF=0, SF=0, OF=0
+)
+
+_LOGIC_REL_TRUTH_TABLES: dict[tuple[bool, bool, bool], str] = {
+    (True,  False, False): "==",
+    (False, True,  True):  "!=",
+    (False, True,  False): "<s",
+    (True,  False, True):  ">=s",
+    (True,  True,  False): "<=s",
+    (False, False, True):  ">s",
+}
+
+
+def _cmp_regime_concrete_pairs(bits: int) -> tuple[tuple[int, int], ...]:
+    """Return 7 concrete ``(lhs_val, rhs_val)`` pairs realizing all reachable ``CMP`` EFLAGS states."""
+    w = max(8, int(bits))
+    mask = (1 << w) - 1
+    sign_bit = 1 << (w - 1)
+    max_s = sign_bit - 1
+    return (
+        (0x12 & mask, 0x12 & mask),                     # eq
+        (0x10 & mask, 0x25 & mask),                     # ult_slt (OF=0, SF=1)
+        (0x10 & mask, (mask - 0x05) & mask),            # ult_sgt_0 (OF=0, SF=0)
+        ((max_s - 2) & mask, (mask - 0x05) & mask),     # ult_sgt_1 (OF=1, SF=1)
+        ((mask - 0x05) & mask, 0x10 & mask),            # ugt_slt_0 (OF=0, SF=1)
+        ((sign_bit + 2) & mask, 0x10 & mask),           # ugt_slt_1 (OF=1, SF=0)
+        (0x25 & mask, 0x10 & mask),                     # ugt_sgt (OF=0, SF=0)
+    )
+
+
+def _x86_alu_eflags(op: str, lv: int, rv: int, bits: int, *, cf_in: int = 0) -> int:
+    """Compute exact x86 ``CF | ZF | SF | OF`` EFLAGS bits for ``op(lv, rv)`` at ``bits`` width."""
+    w = max(1, int(bits))
+    mask = (1 << w) - 1
+    sign_bit = 1 << (w - 1)
+    a = lv & mask
+    b = rv & mask
+    if op in ("cmp", "sub"):
+        res = (a - b) & mask
+        cf = 1 if a < b else 0
+        of = 1 if (((a ^ b) & (a ^ res)) & sign_bit) else 0
+    elif op == "add":
+        res = (a + b) & mask
+        cf = 1 if (a + b) > mask else 0
+        of = 1 if ((~(a ^ b) & (a ^ res)) & sign_bit) else 0
+    elif op == "inc":
+        res = (a + 1) & mask
+        cf = cf_in & 1
+        of = 1 if (a == (sign_bit - 1)) else 0
+    elif op == "dec":
+        res = (a - 1) & mask
+        cf = cf_in & 1
+        of = 1 if (a == sign_bit) else 0
+    elif op == "neg":
+        res = (-a) & mask
+        cf = 0 if a == 0 else 1
+        of = 1 if (a == sign_bit) else 0
+    elif op in ("test", "and"):
+        res = (a & b) & mask
+        cf = 0
+        of = 0
+    elif op == "or":
+        res = (a | b) & mask
+        cf = 0
+        of = 0
+    else:  # xor
+        res = (a ^ b) & mask
+        cf = 0
+        of = 0
+    zf = 1 if res == 0 else 0
+    sf = 1 if (res & sign_bit) else 0
+    return (cf * _EFLAGS_CF) | (zf * _EFLAGS_ZF) | (sf * _EFLAGS_SF) | (of * _EFLAGS_OF)
+
+
+def _unwrap_twos_neg(expr: semantics.SymExpr) -> semantics.SymExpr | None:
+    """Return ``X`` when ``expr`` is ``-X`` or ``0 - X`` (e.g. ``(~X) + 1`` after ``simplify_sym``)."""
+    if isinstance(expr, semantics.SymUnary) and expr.op == "-":
+        return expr.operand
+    if (
+        isinstance(expr, semantics.SymBin)
+        and expr.op == "-"
+        and isinstance(expr.left, semantics.SymConst)
+        and (expr.left.val & ((1 << expr.bits) - 1)) == 0
+    ):
+        return expr.right
+    return None
+
+
+def _build_sym_rotate(
+    mn: str,
+    x: semantics.SymExpr,
+    cnt: semantics.SymExpr,
+    w: int,
+) -> tuple[semantics.SymExpr, semantics.SymExpr | None]:
+    """Expand ``rol`` / ``ror`` into ``(x << k) | (x >> (w - k))`` bitvector ``SymBin`` expressions."""
+    sh_mask = 63 if w >= 64 else 31
+    x_w = _fit_sym_width(x, w)
+    cnt_s = semantics.simplify_sym(cnt)
+    if isinstance(cnt_s, semantics.SymConst):
+        raw_k = cnt_s.val & sh_mask
+        if raw_k == 0:
+            return (x_w, None)
+        k = raw_k % w
+        if k == 0:
+            rot = x_w
+        elif mn == "rol":
+            rot = semantics.simplify_sym(
+                semantics.SymBin(
+                    "|",
+                    semantics.SymBin("<<", x_w, semantics.SymConst(k, w), w),
+                    semantics.SymBin(">>", x_w, semantics.SymConst(w - k, w), w),
+                    w,
+                )
+            )
+        else:
+            rot = semantics.simplify_sym(
+                semantics.SymBin(
+                    "|",
+                    semantics.SymBin(">>", x_w, semantics.SymConst(k, w), w),
+                    semantics.SymBin("<<", x_w, semantics.SymConst(w - k, w), w),
+                    w,
+                )
+            )
+        cf_out = (
+            semantics.SymBin("&", rot, semantics.SymConst(1, w), w)
+            if mn == "rol"
+            else semantics.SymBin("&", semantics.SymBin(">>", rot, semantics.SymConst(w - 1, w), w), semantics.SymConst(1, w), w)
+        )
+        return (_cap_sym_expr(rot), _cap_sym_expr(cf_out))
+
+    # Power-of-two width symbolic rotate: when k == 0, `(0 - 0) & (w - 1) == 0` so `(x << 0) | (x >> 0) == x`!
+    k_sym = semantics.SymBin("&", _fit_sym_width(cnt_s, w), semantics.SymConst(w - 1, w), w)
+    inv_k = semantics.SymBin("&", semantics.SymBin("-", semantics.SymConst(0, w), k_sym, w), semantics.SymConst(w - 1, w), w)
+    if mn == "rol":
+        rot_s = semantics.SymBin("|", semantics.SymBin("<<", x_w, k_sym, w), semantics.SymBin(">>", x_w, inv_k, w), w)
+    else:
+        rot_s = semantics.SymBin("|", semantics.SymBin(">>", x_w, k_sym, w), semantics.SymBin("<<", x_w, inv_k, w), w)
+    return (_cap_sym_expr(rot_s), None)
+
+
+def _build_sym_shld_shrd(
+    mn: str,
+    dst_a: semantics.SymExpr,
+    src_a: semantics.SymExpr,
+    cnt_v: int | None,
+    w: int,
+) -> tuple[semantics.SymExpr | None, semantics.SymExpr | None]:
+    """Expand constant-count ``shld`` / ``shrd`` into ``(dst << k) | (src >> (w - k))`` (or right dual)."""
+    if not isinstance(cnt_v, int):
+        return (None, None)
+    sh_mask = 63 if w >= 64 else 31
+    raw_k = cnt_v & sh_mask
+    dst_w = _fit_sym_width(dst_a, w)
+    src_w = _fit_sym_width(src_a, w)
+    if raw_k == 0:
+        return (dst_w, None)
+    k = raw_k % w
+    if k == 0:
+        return (dst_w, None)
+    if mn == "shld":
+        res_a = semantics.SymBin(
+            "|",
+            semantics.SymBin("<<", dst_w, semantics.SymConst(k, w), w),
+            semantics.SymBin(">>", src_w, semantics.SymConst(w - k, w), w),
+            w,
+        )
+        cf_a = semantics.SymBin("&", semantics.SymBin(">>", dst_w, semantics.SymConst(w - k, w), w), semantics.SymConst(1, w), w)
+    else:
+        res_a = semantics.SymBin(
+            "|",
+            semantics.SymBin(">>", dst_w, semantics.SymConst(k, w), w),
+            semantics.SymBin("<<", src_w, semantics.SymConst(w - k, w), w),
+            w,
+        )
+        cf_a = semantics.SymBin("&", semantics.SymBin(">>", dst_w, semantics.SymConst(k - 1, w), w), semantics.SymConst(1, w), w)
+    return (_cap_sym_expr(res_a), _cap_sym_expr(cf_a))
+
+
+def _sym_carry_add(a: semantics.SymExpr, b: semantics.SymExpr, w: int) -> semantics.SymExpr:
+    """Exact 1-bit (0/1 in ``w`` bits) unsigned carry-out of ``a + b``."""
+    s = semantics.SymBin("+", a, b, w)
+    c_msb = semantics.SymBin(
+        "|",
+        semantics.SymBin("&", a, b, w),
+        semantics.SymBin("&", semantics.SymBin("|", a, b, w), semantics.SymUnary("~", s, w), w),
+        w,
+    )
+    return _cap_sym_expr(semantics.SymBin(">>", c_msb, semantics.SymConst(w - 1, w), w))
+
+
+def _sym_borrow_sub(a: semantics.SymExpr, b: semantics.SymExpr, w: int) -> semantics.SymExpr:
+    """Exact 1-bit (0/1 in ``w`` bits) unsigned borrow-out of ``a - b`` (1 iff ``a <u b``)."""
+    na = semantics.SymUnary("~", a, w)
+    d = semantics.SymBin("-", a, b, w)
+    b_msb = semantics.SymBin(
+        "|",
+        semantics.SymBin("&", na, b, w),
+        semantics.SymBin("&", semantics.SymBin("|", na, b, w), d, w),
+        w,
+    )
+    return _cap_sym_expr(semantics.SymBin(">>", b_msb, semantics.SymConst(w - 1, w), w))
+
+
+def _make_flag_info(
+    mn: str,
+    la: semantics.SymExpr,
+    ra: semantics.SymExpr | None,
+    res_expr: semantics.SymExpr,
+    w: int,
+) -> dict[str, Any]:
+    """Build structured flag provenance for ``cmp``, ``sub``, ``VADD`` subtraction, ``test``, and ALU ops."""
+    la_s = semantics.simplify_sym(la)
+    ra_s = semantics.simplify_sym(ra) if ra is not None else None
+    res_s = semantics.simplify_sym(res_expr)
+    v_lhs = semantics.SymVar("__REL_LHS__", w)
+    v_rhs = semantics.SymVar("__REL_RHS__", w)
+
+    if mn in ("cmp", "sub") and ra_s is not None:
+        return {
+            "kind": mn,
+            "op": "sub",
+            "lhs": la_s,
+            "rhs": ra_s,
+            "expr": res_s,
+            "bits": w,
+            "tpl_l": v_lhs,
+            "tpl_r": v_rhs,
+        }
+
+    if mn == "add" and ra_s is not None:
+        # 1. VMP `VNOR + VADD` subtraction: `(~A) + B` or `B + (~A)` -> compares `(A, B)`!
+        la_is_not = isinstance(la_s, semantics.SymUnary) and la_s.op == "~"
+        ra_is_not = isinstance(ra_s, semantics.SymUnary) and ra_s.op == "~"
+        if la_is_not and not ra_is_not:
+            a_op, b_op = la_s.operand, ra_s  # type: ignore[attr-defined]
+            return {
+                "kind": "sub",
+                "op": "add",
+                "lhs": a_op,
+                "rhs": b_op,
+                "expr": semantics.simplify_sym(semantics.SymBin("-", a_op, b_op, w)),
+                "bits": w,
+                "tpl_l": semantics.SymUnary("~", v_lhs, w),
+                "tpl_r": v_rhs,
+            }
+        if ra_is_not and not la_is_not:
+            a_op, b_op = ra_s.operand, la_s  # type: ignore[attr-defined]
+            return {
+                "kind": "sub",
+                "op": "add",
+                "lhs": a_op,
+                "rhs": b_op,
+                "expr": semantics.simplify_sym(semantics.SymBin("-", a_op, b_op, w)),
+                "bits": w,
+                "tpl_l": v_rhs,
+                "tpl_r": semantics.SymUnary("~", v_lhs, w),
+            }
+        # 2. Two's-complement `A + (~B + 1)` / `A + (0 - B)` / `A + (-B)`
+        neg_r = _unwrap_twos_neg(ra_s)
+        if neg_r is not None:
+            return {
+                "kind": "sub",
+                "op": "add",
+                "lhs": la_s,
+                "rhs": neg_r,
+                "expr": semantics.simplify_sym(semantics.SymBin("-", la_s, neg_r, w)),
+                "bits": w,
+                "tpl_l": v_lhs,
+                "tpl_r": semantics.SymUnary("-", v_rhs, w),
+            }
+        neg_l = _unwrap_twos_neg(la_s)
+        if neg_l is not None:
+            return {
+                "kind": "sub",
+                "op": "add",
+                "lhs": ra_s,
+                "rhs": neg_l,
+                "expr": semantics.simplify_sym(semantics.SymBin("-", ra_s, neg_l, w)),
+                "bits": w,
+                "tpl_l": semantics.SymUnary("-", v_rhs, w),
+                "tpl_r": v_lhs,
+            }
+        # 3. Two-step `(A + ~B) + 1`
+        mask_w = (1 << w) - 1
+        if isinstance(ra_s, semantics.SymConst) and (ra_s.val & mask_w) == 1 and isinstance(la_s, semantics.SymBin) and la_s.op == "+":
+            if isinstance(la_s.right, semantics.SymUnary) and la_s.right.op == "~":
+                return {
+                    "kind": "sub",
+                    "op": "add",
+                    "lhs": la_s.left,
+                    "rhs": la_s.right.operand,
+                    "expr": res_s,
+                    "bits": w,
+                    "tpl_l": semantics.SymBin("+", v_lhs, semantics.SymUnary("~", v_rhs, w), w),
+                    "tpl_r": semantics.SymConst(1, w),
+                }
+            if isinstance(la_s.left, semantics.SymUnary) and la_s.left.op == "~":
+                return {
+                    "kind": "sub",
+                    "op": "add",
+                    "lhs": la_s.right,
+                    "rhs": la_s.left.operand,
+                    "expr": res_s,
+                    "bits": w,
+                    "tpl_l": semantics.SymBin("+", semantics.SymUnary("~", v_rhs, w), v_lhs, w),
+                    "tpl_r": semantics.SymConst(1, w),
+                }
+        # 4. Negative immediate addition `A + (-C)` (two's-complement compare against `C = (-imm) & mask`!)
+        sign_w = 1 << (w - 1)
+        if isinstance(ra_s, semantics.SymConst) and (ra_s.val & mask_w) != 0 and (ra_s.val & mask_w) != sign_w:
+            pos_c = (-ra_s.val) & mask_w
+            rhs_pos = semantics.SymConst(pos_c, w)
+            return {
+                "kind": "sub",
+                "op": "add",
+                "lhs": la_s,
+                "rhs": rhs_pos,
+                "expr": semantics.simplify_sym(semantics.SymBin("-", la_s, rhs_pos, w)),
+                "bits": w,
+                "tpl_l": v_lhs,
+                "tpl_r": semantics.SymUnary("-", v_rhs, w),
+            }
+        if isinstance(la_s, semantics.SymConst) and (la_s.val & mask_w) != 0 and (la_s.val & mask_w) != sign_w:
+            pos_c = (-la_s.val) & mask_w
+            rhs_pos = semantics.SymConst(pos_c, w)
+            return {
+                "kind": "sub",
+                "op": "add",
+                "lhs": ra_s,
+                "rhs": rhs_pos,
+                "expr": semantics.simplify_sym(semantics.SymBin("-", ra_s, rhs_pos, w)),
+                "bits": w,
+                "tpl_l": semantics.SymUnary("-", v_rhs, w),
+                "tpl_r": v_lhs,
+            }
+        return {
+            "kind": "alu",
+            "op": "add",
+            "lhs": res_s,
+            "rhs": semantics.SymConst(0, w),
+            "expr": res_s,
+            "bits": w,
+        }
+
+    if mn in ("test", "and", "or", "xor") and ra_s is not None:
+        info: dict[str, Any] = {
+            "kind": "test" if mn == "test" else "alu",
+            "op": mn,
+            "lhs": res_s,
+            "rhs": semantics.SymConst(0, w),
+            "expr": res_s,
+            "bits": w,
+        }
+        if isinstance(res_s, semantics.SymBin) and res_s.op == "-":
+            diff_v = semantics.SymBin("-", v_lhs, v_rhs, w)
+            info["diff_lhs"] = res_s.left
+            info["diff_rhs"] = res_s.right
+            info["diff_tpl_l"] = diff_v
+            info["diff_tpl_r"] = diff_v
+        return info
+
+    if mn == "inc" and isinstance(la_s, semantics.SymBin) and la_s.op == "+":
+        if isinstance(la_s.right, semantics.SymUnary) and la_s.right.op == "~":
+            return {
+                "kind": "sub",
+                "op": "inc_after_add_not",
+                "lhs": la_s.left,
+                "rhs": la_s.right.operand,
+                "expr": res_s,
+                "bits": w,
+                "tpl_l": semantics.SymBin("+", v_lhs, semantics.SymUnary("~", v_rhs, w), w),
+                "tpl_r": semantics.SymConst(1, w),
+            }
+        if isinstance(la_s.left, semantics.SymUnary) and la_s.left.op == "~":
+            return {
+                "kind": "sub",
+                "op": "inc_after_add_not",
+                "lhs": la_s.right,
+                "rhs": la_s.left.operand,
+                "expr": res_s,
+                "bits": w,
+                "tpl_l": semantics.SymBin("+", semantics.SymUnary("~", v_rhs, w), v_lhs, w),
+                "tpl_r": semantics.SymConst(1, w),
+            }
+
+    return {
+        "kind": "alu",
+        "op": mn,
+        "lhs": res_s,
+        "rhs": semantics.SymConst(0, w),
+        "expr": res_s,
+        "bits": w,
+    }
+
+
+def classify_eflags_relation(
+    selector_ast: semantics.SymExpr,
+    val_0: int,
+    val_1: int,
+    flag_origins_detail: dict[str, dict[str, Any]] | None = None,
+    *,
+    default_flag_var: str | None = None,
+    default_lhs: semantics.SymExpr | None = None,
+    default_rhs: semantics.SymExpr | None = None,
+) -> tuple[str, semantics.SymExpr, semantics.SymExpr] | None:
+    """Evaluate ``selector_ast`` across the canonical x86 ``CF/ZF/SF/OF`` comparison regimes
+    and recover the exact relational operator ``(rel_op, lhs_ast, rhs_ast)`` selecting ``val_0``."""
+    if val_0 == val_1:
+        return None
+    simp_sel = semantics.simplify_sym(selector_ast)
+    svars = _collect_sym_vars(simp_sel)
+    if not svars:
+        return None
+
+    details: dict[str, dict[str, Any]] = dict(flag_origins_detail or {})
+    if not details and default_lhs is not None and default_rhs is not None:
+        fvar = default_flag_var or (next(iter(svars)) if len(svars) == 1 else None)
+        if fvar:
+            w_d = default_lhs.bits
+            details[fvar] = _make_flag_info(
+                "cmp",
+                default_lhs,
+                _fit_sym_width(default_rhs, w_d),
+                semantics.SymBin("-", default_lhs, _fit_sym_width(default_rhs, w_d), w_d),
+                w_d,
+            )
+
+    matched_vars = [vn for vn in sorted(svars) if vn in details]
+    if not matched_vars:
+        return None
+    other_vars = [vn for vn in sorted(svars) if vn not in details]
+
+    # Collect candidate 2-operand `(lhs, rhs, bits)` comparisons (preferring cmp/sub/VADD subtraction)
+    cand_pairs: list[tuple[semantics.SymExpr, semantics.SymExpr, int]] = []
+    for vn in reversed(matched_vars):
+        dv = details[vn]
+        if dv.get("kind") in ("cmp", "sub") and dv.get("tpl_l") is not None:
+            pair = (dv["lhs"], dv["rhs"], int(dv["bits"]))
+            if pair not in cand_pairs:
+                cand_pairs.append(pair)
+    for vn in reversed(matched_vars):
+        dv = details[vn]
+        if "diff_lhs" in dv and "diff_rhs" in dv:
+            pair = (dv["diff_lhs"], dv["diff_rhs"], int(dv["bits"]))
+            if pair not in cand_pairs:
+                cand_pairs.append(pair)
+
+    # Pass A: Full 2-operand relational classification (`==, !=, <u, <=u, >u, >=u, <s, <=s, >s, >=s`)
+    for lhs_c, rhs_c, w_c in cand_pairs:
+        mask_c = (1 << max(1, w_c)) - 1
+        regime_pairs = _cmp_regime_concrete_pairs(w_c)
+        evals7: list[int] = []
+        valid7 = True
+        for a_val, b_val in regime_pairs:
+            ab_env = {"__REL_LHS__": a_val, "__REL_RHS__": b_val}
+            env: dict[str, int] = {k: 0 for k in svars}
+            for vn in matched_vars:
+                dv = details[vn]
+                if dv.get("tpl_l") is not None and dv.get("lhs") == lhs_c and dv.get("rhs") == rhs_c:
+                    lv = _eval_sym_with_env(dv["tpl_l"], ab_env)
+                    rv = _eval_sym_with_env(dv["tpl_r"], ab_env)
+                    if lv is None or rv is None:
+                        valid7 = False
+                        break
+                    op_k = str(dv["op"])
+                    if op_k == "inc_after_add_not":
+                        cf_pre = 1 if ((a_val & mask_c) + ((~b_val) & mask_c)) > mask_c else 0
+                        env[vn] = _x86_alu_eflags("inc", lv, 1, w_c, cf_in=cf_pre)
+                    else:
+                        env[vn] = _x86_alu_eflags(op_k, lv, rv, w_c)
+                elif dv.get("diff_tpl_l") is not None and dv.get("diff_lhs") == lhs_c and dv.get("diff_rhs") == rhs_c:
+                    lv = _eval_sym_with_env(dv["diff_tpl_l"], ab_env)
+                    if lv is None:
+                        valid7 = False
+                        break
+                    env[vn] = _x86_alu_eflags("and", lv, lv, w_c)
+                else:
+                    valid7 = False
+                    break
+            if not valid7:
+                break
+            ev = _eval_sym_with_env(simp_sel, env)
+            if ev is None or ev not in (val_0, val_1):
+                valid7 = False
+                break
+            if other_vars:
+                env_alt = dict(env)
+                for ov in other_vars:
+                    env_alt[ov] = 0x12345678
+                if _eval_sym_with_env(simp_sel, env_alt) != ev:
+                    valid7 = False
+                    break
+            evals7.append(ev)
+
+        if valid7 and len(evals7) == 7:
+            vec7 = tuple(ev == val_0 for ev in evals7)
+            rel_op = _CMP_REL_TRUTH_TABLES.get(vec7)
+            if rel_op is not None:
+                return (rel_op, lhs_c, rhs_c)
+
+    # Pass B: Logic / ALU flags against 0 (`test`, `and`, `or`, `xor`, `neg`, etc.)
+    for vn in reversed(matched_vars):
+        dv = details[vn]
+        expr_c = semantics.simplify_sym(dv["expr"])
+        w_c = int(dv["bits"])
+        zero_c = semantics.SymConst(0, w_c)
+        evals3: list[int] = []
+        valid3 = True
+        for _rname, fl_bits in _LOGIC_EFLAGS_STATES:
+            env3 = {k: (fl_bits if k == vn else 0) for k in svars}
+            ev3 = _eval_sym_with_env(simp_sel, env3)
+            if ev3 is None or ev3 not in (val_0, val_1):
+                valid3 = False
+                break
+            if len(svars) > 1:
+                env3_alt = {k: (fl_bits if k == vn else 0x12345678) for k in svars}
+                if _eval_sym_with_env(simp_sel, env3_alt) != ev3:
+                    valid3 = False
+                    break
+            evals3.append(ev3)
+        if valid3 and len(evals3) == 3:
+            vec3 = (evals3[0] == val_0, evals3[1] == val_0, evals3[2] == val_0)
+            rel_op3 = _LOGIC_REL_TRUTH_TABLES.get(vec3)
+            if rel_op3 is not None:
+                if rel_op3 in ("==", "!=") and isinstance(expr_c, semantics.SymBin) and expr_c.op in ("-", "^"):
+                    return (rel_op3, expr_c.left, expr_c.right)
+                return (rel_op3, expr_c, zero_c)
+
+    return None
+
+
+def _build_z3_rel_constraint(rel_op: str, l_bv: Any, r_bv: Any) -> Any:
+    """Build exact Z3 bitvector predicate for ``rel_op`` in ``CANONICAL_REL_OPS``."""
+    import z3
+
+    lw = int(l_bv.size())
+    rw = int(r_bv.size())
+    if lw != rw:
+        tw = max(lw, rw)
+        if lw < tw:
+            l_bv = z3.ZeroExt(tw - lw, l_bv)
+        if rw < tw:
+            r_bv = z3.ZeroExt(tw - rw, r_bv)
+    if rel_op == "==":
+        return l_bv == r_bv
+    if rel_op == "!=":
+        return l_bv != r_bv
+    if rel_op == "<u":
+        return z3.ULT(l_bv, r_bv)
+    if rel_op == "<=u":
+        return z3.ULE(l_bv, r_bv)
+    if rel_op == ">u":
+        return z3.UGT(l_bv, r_bv)
+    if rel_op == ">=u":
+        return z3.UGE(l_bv, r_bv)
+    if rel_op == "<s":
+        return l_bv < r_bv
+    if rel_op == "<=s":
+        return l_bv <= r_bv
+    if rel_op == ">s":
+        return l_bv > r_bv
+    if rel_op == ">=s":
+        return l_bv >= r_bv
+    return l_bv == r_bv
+
+
+def solve_relational_condition(
+    rel_op: str,
+    lhs_expr: semantics.SymExpr,
+    rhs_expr: semantics.SymExpr,
+    *,
+    extra_constraints: list[tuple[str, semantics.SymExpr, semantics.SymExpr]] | None = None,
+    max_dag_nodes: int = 384,
+    max_dag_depth: int = 36,
+    max_tree_nodes: int = 4096,
+) -> dict[str, Any]:
+    """Solve exact Z3 bitvector relational constraints (and optional accumulated path constraints)
+    for both ``branch_0`` (``zero_branch``: ``lhs <rel_op> rhs``) and ``branch_1`` (``nonzero_branch``)."""
+    lhs_s = semantics.simplify_sym(lhs_expr)
+    rhs_s = semantics.simplify_sym(rhs_expr)
+    cond_str = f"({lhs_s.render()}) {rel_op} {rhs_s.render()}"
+
+    all_exprs = [lhs_s, rhs_s]
+    for _op_e, le_e, re_e in (extra_constraints or ()):
+        all_exprs.append(semantics.simplify_sym(le_e))
+        all_exprs.append(semantics.simplify_sym(re_e))
+
+    for chk_e in all_exprs:
+        dn, dd = semantics._sym_dag_size(chk_e, limit=max_dag_nodes + 1)
+        tn = semantics._sym_tree_size(chk_e, limit=max_tree_nodes + 1)
+        if dn > max_dag_nodes or dd > max_dag_depth or tn > max_tree_nodes:
+            return {
+                "solver_available": False,
+                "crypto_barrier": True,
+                "reason": f"dag_complexity_exceeded(nodes={dn},depth={dd},tree={tn})",
+                "condition": cond_str,
+                "condition_op": rel_op,
+                "lhs_expr": lhs_s.render(),
+                "rhs_expr": rhs_s.render(),
+            }
+
+    if not semantics.z3_available():
+        return {
+            "solver_available": False,
+            "condition": cond_str,
+            "condition_op": rel_op,
+            "lhs_expr": lhs_s.render(),
+            "rhs_expr": rhs_s.render(),
+        }
+
+    try:
+        import z3
+
+        vmap: dict[str, Any] = {}
+        l_bv, vmap = semantics.sym_to_z3(lhs_s, vmap)
+        r_bv, vmap = semantics.sym_to_z3(rhs_s, vmap)
+        pred = _build_z3_rel_constraint(rel_op, l_bv, r_bv)
+
+        prefix_preds: list[Any] = []
+        for op_p, lp_e, rp_e in (extra_constraints or ()):
+            lp_bv, vmap = semantics.sym_to_z3(semantics.simplify_sym(lp_e), vmap)
+            rp_bv, vmap = semantics.sym_to_z3(semantics.simplify_sym(rp_e), vmap)
+            prefix_preds.append(_build_z3_rel_constraint(op_p, lp_bv, rp_bv))
+
+        out: dict[str, Any] = {
+            "solver_available": True,
+            "condition": cond_str,
+            "condition_op": rel_op,
+            "lhs_expr": lhs_s.render(),
+            "rhs_expr": rhs_s.render(),
+        }
+        for label, arm_pred in (("zero_branch", pred), ("nonzero_branch", z3.Not(pred))):
+            s = z3.Solver()
+            s.set("timeout", 1500)
+            for pp in prefix_preds:
+                s.add(pp)
+            s.add(arm_pred)
+            chk = s.check()
+            if chk == z3.sat:
+                mdl = s.model()
+                assigns: dict[str, str] = {}
+                for _k, sym_v in sorted(vmap.items()):
+                    val_ref = mdl.eval(sym_v, model_completion=True)
+                    try:
+                        assigns[str(sym_v)] = f"0x{int(val_ref.as_long()):X}"
+                    except Exception:
+                        assigns[str(sym_v)] = str(val_ref)
+                out[label] = {"satisfiable": True, "example_inputs": assigns}
+            else:
+                out[label] = {"satisfiable": False, "status": str(chk)}
+        return out
+    except Exception as exc:
+        return {
+            "solver_available": False,
+            "condition": cond_str,
+            "condition_op": rel_op,
+            "lhs_expr": lhs_s.render(),
+            "rhs_expr": rhs_s.render(),
+            "error": str(exc),
+        }
 
 
 def _build_initial_state(
@@ -784,6 +1514,23 @@ def _execute_single_handler(
         if mn == "std":
             state.df_flag = True
             continue
+        if mn == "clc":
+            state.cf_val = 0
+            state.cf_ast = semantics.SymConst(0, 1)
+            continue
+        if mn == "stc":
+            state.cf_val = 1
+            state.cf_ast = semantics.SymConst(1, 1)
+            continue
+        if mn == "cmc":
+            if state.cf_val is not None:
+                state.cf_val = 1 - state.cf_val
+                state.cf_ast = semantics.SymConst(state.cf_val, 1)
+            elif state.cf_ast is not None:
+                state.cf_ast = semantics.simplify_sym(
+                    semantics.SymBin("^", state.cf_ast, semantics.SymConst(1, state.cf_ast.bits), state.cf_ast.bits)
+                )
+            continue
 
         if mn.startswith("rep movs") or mn in ("movsb", "movsw", "movsd", "movsq"):
             elem = 1 if mn.endswith("b") else (2 if mn.endswith("w") else (8 if mn.endswith("q") else 4))
@@ -932,16 +1679,19 @@ def _execute_single_handler(
             d_rf = core._root_fam(ops[0].lower())
             if d_rf:
                 state.regs_sym.pop(d_rf, None)
+            state.cf_val = None
+            state.cf_ast = None
             if isinstance(lv_m, int) and isinstance(rv_m, int):
                 res_m = (lv_m * rv_m) & ((1 << d_bits) - 1)
                 semantics._conc_write_reg(state.regs_c, ops[0], res_m, t_arch)
                 _write_reg_ast_arch(state.regs_ast, ops[0], semantics.SymConst(res_m, d_bits), t_arch)
             else:
                 semantics._conc_write_reg(state.regs_c, ops[0], None, t_arch)
-                new_m = semantics.simplify_sym(semantics.SymBin("*", la_m, ra_m, d_bits))
+                new_m = _cap_sym_expr(semantics.SymBin("*", la_m, ra_m, d_bits))
                 _write_reg_ast_arch(state.regs_ast, ops[0], new_m, t_arch)
-                if not isinstance(new_m, semantics.SymConst):
+                if not isinstance(new_m, semantics.SymConst) and not in_table_rel_dispatch:
                     state.last_symbolic_alu = new_m
+                    state.last_flag_info = _make_flag_info("imul", la_m, ra_m, new_m, d_bits)
             continue
 
         if mn == "push" and len(ops) == 1:
@@ -984,6 +1734,8 @@ def _execute_single_handler(
                 state.mem_ast[sp_v] = semantics.SymVar(state.mem_sym[sp_v], full_bits)
                 if step > 0 and state.last_symbolic_alu is not None:
                     state.flag_origins[fl_lbl] = state.last_symbolic_alu
+                    if state.last_flag_info is not None:
+                        state.flag_origins_detail[fl_lbl] = dict(state.last_flag_info)
         elif mn == "pop" and len(ops) == 1:
             sp_v = state.regs_c.get("esp")
             if isinstance(sp_v, int):
@@ -1016,6 +1768,17 @@ def _execute_single_handler(
         elif mn in ("popf", "popfd", "popfq"):
             sp_v = state.regs_c.get("esp")
             if isinstance(sp_v, int):
+                fl_c = state.mem_c.get(sp_v)
+                fl_a = state.mem_ast.get(sp_v)
+                if isinstance(fl_c, int):
+                    state.cf_val = fl_c & 1
+                    state.cf_ast = semantics.SymConst(state.cf_val, 1)
+                elif fl_a is not None:
+                    state.cf_val = None
+                    state.cf_ast = _cap_sym_expr(semantics.SymBin("&", fl_a, semantics.SymConst(1, fl_a.bits), fl_a.bits))
+                else:
+                    state.cf_val = None
+                    state.cf_ast = None
                 new_sp = (sp_v + word_size) & full_mask
                 state.regs_c["esp"] = new_sp
                 state.regs_ast["esp"] = semantics.SymConst(new_sp, full_bits)
@@ -1184,24 +1947,83 @@ def _execute_single_handler(
                     state.regs_sym[d_rf] = f"ASLR_DELTA(0x{addr:X})"
                 else:
                     state.regs_sym.pop(d_rf, None)
-        elif mn in ("cmp", "test") and len(ops) == 2:
+        elif mn == "bt" and len(ops) == 2:
             if "[" in ops[0]:
+                addr_bt = semantics._conc_eval_addr(ops[0], state.regs_c, ins.rva, ins.size, eff_base, t_arch)
+                lv_bt = state.mem_c.get(addr_bt) if isinstance(addr_bt, int) else None
+                la_bt = state.mem_ast.get(addr_bt) if isinstance(addr_bt, int) else None
+                if la_bt is None:
+                    la_bt = (
+                        semantics.SymConst(lv_bt, full_bits)
+                        if isinstance(lv_bt, int)
+                        else semantics.SymMem(_eval_sym_addr(ops[0], state, ins.rva, ins.size, eff_base, t_arch), full_bits)
+                    )
+            else:
+                lv_bt, b_w = semantics._conc_read_reg(state.regs_c, ops[0], t_arch)
+                la_bt = _fit_sym_width(_read_op_ast(ops[0], state, t_arch), b_w)
+            rv_bt, _ = semantics._conc_read_reg(state.regs_c, ops[1], t_arch) if "[" not in ops[1] else (None, 32)
+            if rv_bt is None:
+                rv_bt = semantics._parse_int_tok(ops[1])
+            ra_bt = _fit_sym_width(_read_op_ast(ops[1], state, t_arch), la_bt.bits)
+            sh_bt = 63 if la_bt.bits >= 64 else 31
+            if isinstance(lv_bt, int) and isinstance(rv_bt, int):
+                state.cf_val = (lv_bt >> (rv_bt & sh_bt)) & 1
+                state.cf_ast = semantics.SymConst(state.cf_val, 1)
+            else:
+                state.cf_val = None
+                state.cf_ast = _cap_sym_expr(
+                    semantics.SymBin("&", semantics.SymBin(">>", la_bt, ra_bt, la_bt.bits), semantics.SymConst(1, la_bt.bits), la_bt.bits)
+                )
+        elif mn in ("cmp", "test") and len(ops) == 2:
+            lv_c: int | None = None
+            rv_c: int | None = None
+            if "[" in ops[0]:
+                w_cmp = 8 if "byte" in ops[0].lower() else (16 if "word" in ops[0].lower() and "dword" not in ops[0].lower() and "qword" not in ops[0].lower() else (32 if "dword" in ops[0].lower() else full_bits))
                 addr_l = semantics._conc_eval_addr(ops[0], state.regs_c, ins.rva, ins.size, eff_base, t_arch)
+                lv_c = state.mem_c.get(addr_l) if isinstance(addr_l, int) else None
                 la = state.mem_ast.get(addr_l) if isinstance(addr_l, int) else None
                 if la is None:
-                    la = semantics.SymMem(_eval_sym_addr(ops[0], state, ins.rva, ins.size, eff_base, t_arch), full_bits)
+                    la = (
+                        semantics.SymConst(lv_c, w_cmp)
+                        if isinstance(lv_c, int)
+                        else semantics.SymMem(_eval_sym_addr(ops[0], state, ins.rva, ins.size, eff_base, t_arch), w_cmp)
+                    )
+                else:
+                    la = _fit_sym_width(la, w_cmp)
             else:
+                lv_c, _ = semantics._conc_read_reg(state.regs_c, ops[0], t_arch)
                 la = _read_op_ast(ops[0], state, t_arch)
             if "[" in ops[1]:
                 addr_r = semantics._conc_eval_addr(ops[1], state.regs_c, ins.rva, ins.size, eff_base, t_arch)
+                rv_c = state.mem_c.get(addr_r) if isinstance(addr_r, int) else None
                 ra = state.mem_ast.get(addr_r) if isinstance(addr_r, int) else None
                 if la is not None and ra is None:
-                    ra = semantics.SymMem(_eval_sym_addr(ops[1], state, ins.rva, ins.size, eff_base, t_arch), la.bits)
+                    ra = (
+                        semantics.SymConst(rv_c, la.bits)
+                        if isinstance(rv_c, int)
+                        else semantics.SymMem(_eval_sym_addr(ops[1], state, ins.rva, ins.size, eff_base, t_arch), la.bits)
+                    )
+                elif ra is not None:
+                    ra = _fit_sym_width(ra, la.bits)
             else:
+                rv_c, _ = semantics._conc_read_reg(state.regs_c, ops[1], t_arch)
+                if rv_c is None:
+                    rv_c = semantics._parse_int_tok(ops[1])
                 ra = _fit_sym_width(_read_op_ast(ops[1], state, t_arch), la.bits)
-            comb = semantics.simplify_sym(semantics.SymBin("-" if mn == "cmp" else "&", la, ra, la.bits))
-            if not isinstance(comb, semantics.SymConst) and not in_table_rel_dispatch:
+            c_mask = (1 << la.bits) - 1
+            if mn == "test":
+                state.cf_val = 0
+                state.cf_ast = semantics.SymConst(0, 1)
+            elif isinstance(lv_c, int) and isinstance(rv_c, int):
+                state.cf_val = 1 if (lv_c & c_mask) < (rv_c & c_mask) else 0
+                state.cf_ast = semantics.SymConst(state.cf_val, 1)
+            else:
+                state.cf_val = None
+                state.cf_ast = _sym_borrow_sub(la, ra, la.bits)
+            comb = _cap_sym_expr(semantics.SymBin("-" if mn == "cmp" else "&", la, ra, la.bits))
+            if not (isinstance(la, semantics.SymConst) and isinstance(ra, semantics.SymConst)) and not in_table_rel_dispatch:
                 state.last_symbolic_alu = comb
+                state.last_flag_info = _make_flag_info(mn, la, ra, comb, la.bits)
         elif mn in ("add", "sub", "xor", "and", "or", "rol", "ror", "shl", "sal", "shr", "sar") and len(ops) == 2:
             ast_op = {"add": "+", "sub": "-", "xor": "^", "and": "&", "or": "|", "shl": "<<", "sal": "<<", "shr": ">>", "sar": ">>"}.get(mn)
             if "[" in ops[0]:
@@ -1223,38 +2045,86 @@ def _execute_single_handler(
                         m_mask = (1 << w_m) - 1
                         sh_m = 0x3F if w_m >= 64 else 0x1F
                         sub_m = cur_m & m_mask
+                        rv_m = rv & m_mask
                         if mn == "xor":
-                            sub_m = (sub_m ^ rv) & m_mask
+                            sub_m = (sub_m ^ rv_m) & m_mask
+                            state.cf_val = 0
                         elif mn == "add":
-                            sub_m = (sub_m + rv) & m_mask
+                            state.cf_val = 1 if (sub_m + rv_m) > m_mask else 0
+                            sub_m = (sub_m + rv_m) & m_mask
                         elif mn == "sub":
-                            sub_m = (sub_m - rv) & m_mask
+                            state.cf_val = 1 if sub_m < rv_m else 0
+                            sub_m = (sub_m - rv_m) & m_mask
                         elif mn == "and":
-                            sub_m = (sub_m & rv) & m_mask
+                            sub_m = (sub_m & rv_m) & m_mask
+                            state.cf_val = 0
                         elif mn == "or":
-                            sub_m = (sub_m | rv) & m_mask
+                            sub_m = (sub_m | rv_m) & m_mask
+                            state.cf_val = 0
                         elif mn in ("shl", "sal"):
-                            sub_m = (sub_m << (rv & sh_m)) & m_mask
+                            rk = rv & sh_m
+                            if rk > 0:
+                                state.cf_val = ((sub_m >> (w_m - rk)) & 1) if rk <= w_m else 0
+                            sub_m = (sub_m << rk) & m_mask
                         elif mn == "shr":
-                            sub_m = (sub_m & m_mask) >> (rv & sh_m)
+                            rk = rv & sh_m
+                            if rk > 0:
+                                state.cf_val = ((sub_m >> (rk - 1)) & 1) if rk <= w_m else 0
+                            sub_m = (sub_m & m_mask) >> rk
                         elif mn == "sar":
+                            rk = rv & sh_m
                             s_bit = 1 << (w_m - 1)
                             s_val = (sub_m - (1 << w_m)) if (sub_m & s_bit) else sub_m
-                            sub_m = (s_val >> (rv & sh_m)) & m_mask
+                            if rk > 0:
+                                state.cf_val = ((sub_m >> (rk - 1)) & 1) if rk <= w_m else (1 if (sub_m & s_bit) else 0)
+                            sub_m = (s_val >> rk) & m_mask
                         elif mn == "rol":
+                            rk = rv & sh_m
                             sub_m = semantics._rol(sub_m, rv, w_m)
+                            if rk > 0:
+                                state.cf_val = sub_m & 1
                         elif mn == "ror":
+                            rk = rv & sh_m
                             sub_m = semantics._ror(sub_m, rv, w_m)
+                            if rk > 0:
+                                state.cf_val = (sub_m >> (w_m - 1)) & 1
+                        state.cf_ast = semantics.SymConst(state.cf_val, 1) if state.cf_val is not None else state.cf_ast
                         new_mc = (cur_m & ~m_mask) | sub_m
                         state.mem_c[addr] = new_mc
                         state.mem_ast[addr] = semantics.SymConst(new_mc, full_bits if w_m < full_bits else w_m)
                     else:
                         state.mem_c[addr] = None
-                        if ast_op is not None:
-                            new_ast = semantics.simplify_sym(semantics.SymBin(ast_op, cur_ast, ra_w, w_m))
-                            state.mem_ast[addr] = new_ast
-                            if not isinstance(new_ast, semantics.SymConst):
-                                state.last_symbolic_alu = new_ast
+                        new_ast_m: semantics.SymExpr | None = None
+                        if mn in ("rol", "ror"):
+                            new_ast_m, cf_rot = _build_sym_rotate(mn, cur_ast, ra_w, w_m)
+                            if cf_rot is not None:
+                                state.cf_val = None
+                                state.cf_ast = cf_rot
+                        elif ast_op is not None:
+                            if mn == "add" and (_neg_rm := _unwrap_twos_neg(ra_w)) is not None:
+                                new_ast_m = _cap_sym_expr(semantics.SymBin("-", cur_ast, _neg_rm, w_m))
+                            elif mn == "add" and (_neg_lm := _unwrap_twos_neg(cur_ast)) is not None:
+                                new_ast_m = _cap_sym_expr(semantics.SymBin("-", ra_w, _neg_lm, w_m))
+                            else:
+                                new_ast_m = _cap_sym_expr(semantics.SymBin(ast_op, cur_ast, ra_w, w_m))
+                            if mn in ("xor", "and", "or"):
+                                state.cf_val = 0
+                                state.cf_ast = semantics.SymConst(0, 1)
+                            elif mn == "add":
+                                state.cf_val = None
+                                state.cf_ast = _sym_carry_add(cur_ast, ra_w, w_m)
+                            elif mn == "sub":
+                                state.cf_val = None
+                                state.cf_ast = _sym_borrow_sub(cur_ast, ra_w, w_m)
+                            else:
+                                state.cf_val = None
+                                state.cf_ast = None
+                        if new_ast_m is not None:
+                            state.mem_ast[addr] = new_ast_m
+                            if not (isinstance(cur_ast, semantics.SymConst) and isinstance(ra_w, semantics.SymConst)) and not in_table_rel_dispatch:
+                                state.last_symbolic_alu = new_ast_m
+                                if mn in ("add", "sub", "xor", "and", "or"):
+                                    state.last_flag_info = _make_flag_info(mn, cur_ast, ra_w, new_ast_m, w_m)
             else:
                 lv, l_bits = semantics._conc_read_reg(state.regs_c, ops[0], t_arch)
                 la = _fit_sym_width(_read_op_ast(ops[0], state, t_arch), l_bits)
@@ -1288,37 +2158,180 @@ def _execute_single_handler(
                 if isinstance(lv, int) and isinstance(rv, int):
                     b_mask = (1 << l_bits) - 1
                     sh_m_reg = 0x3F if l_bits >= 64 else 0x1F
+                    lv_u = lv & b_mask
+                    rv_u = rv & b_mask
                     if mn == "add":
-                        res_v = (lv + rv) & b_mask
+                        state.cf_val = 1 if (lv_u + rv_u) > b_mask else 0
+                        res_v = (lv_u + rv_u) & b_mask
                     elif mn == "sub":
-                        res_v = (lv - rv) & b_mask
+                        state.cf_val = 1 if lv_u < rv_u else 0
+                        res_v = (lv_u - rv_u) & b_mask
                     elif mn == "xor":
-                        res_v = (lv ^ rv) & b_mask
+                        res_v = (lv_u ^ rv_u) & b_mask
+                        state.cf_val = 0
                     elif mn == "and":
-                        res_v = (lv & rv) & b_mask
+                        res_v = (lv_u & rv_u) & b_mask
+                        state.cf_val = 0
                     elif mn == "or":
-                        res_v = (lv | rv) & b_mask
+                        res_v = (lv_u | rv_u) & b_mask
+                        state.cf_val = 0
                     elif mn in ("shl", "sal"):
-                        res_v = (lv << (rv & sh_m_reg)) & b_mask
+                        rk = rv & sh_m_reg
+                        if rk > 0:
+                            state.cf_val = ((lv_u >> (l_bits - rk)) & 1) if rk <= l_bits else 0
+                        res_v = (lv_u << rk) & b_mask
                     elif mn == "shr":
-                        res_v = (lv & b_mask) >> (rv & sh_m_reg)
+                        rk = rv & sh_m_reg
+                        if rk > 0:
+                            state.cf_val = ((lv_u >> (rk - 1)) & 1) if rk <= l_bits else 0
+                        res_v = lv_u >> rk
                     elif mn == "sar":
+                        rk = rv & sh_m_reg
                         s_bit = 1 << (l_bits - 1)
-                        signed_lv = (lv - (1 << l_bits)) if (lv & s_bit) else lv
-                        res_v = (signed_lv >> (rv & sh_m_reg)) & b_mask
+                        signed_lv = (lv_u - (1 << l_bits)) if (lv_u & s_bit) else lv_u
+                        if rk > 0:
+                            state.cf_val = ((lv_u >> (rk - 1)) & 1) if rk <= l_bits else (1 if (lv_u & s_bit) else 0)
+                        res_v = (signed_lv >> rk) & b_mask
                     elif mn == "rol":
-                        res_v = semantics._rol(lv, rv, l_bits)
+                        rk = rv & sh_m_reg
+                        res_v = semantics._rol(lv_u, rv, l_bits)
+                        if rk > 0:
+                            state.cf_val = res_v & 1
                     else:
-                        res_v = semantics._ror(lv, rv, l_bits)
+                        rk = rv & sh_m_reg
+                        res_v = semantics._ror(lv_u, rv, l_bits)
+                        if rk > 0:
+                            state.cf_val = (res_v >> (l_bits - 1)) & 1
+                    state.cf_ast = semantics.SymConst(state.cf_val, 1) if state.cf_val is not None else state.cf_ast
                     semantics._conc_write_reg(state.regs_c, ops[0], res_v, t_arch)
                     _write_reg_ast_arch(state.regs_ast, ops[0], semantics.SymConst(res_v, l_bits), t_arch)
                 else:
                     semantics._conc_write_reg(state.regs_c, ops[0], None, t_arch)
-                    if ast_op is not None:
-                        new_ast = _cap_sym_expr(semantics.simplify_sym(semantics.SymBin(ast_op, la, ra, l_bits)))
-                        _write_reg_ast_arch(state.regs_ast, ops[0], new_ast, t_arch)
-                        if not isinstance(new_ast, semantics.SymConst) and not in_table_rel_dispatch:
-                            state.last_symbolic_alu = new_ast
+                    new_ast_r: semantics.SymExpr | None = None
+                    if mn in ("rol", "ror"):
+                        new_ast_r, cf_rot = _build_sym_rotate(mn, la, ra, l_bits)
+                        if cf_rot is not None:
+                            state.cf_val = None
+                            state.cf_ast = cf_rot
+                    elif ast_op is not None:
+                        if mn == "add" and (_neg_r := _unwrap_twos_neg(ra)) is not None:
+                            new_ast_r = _cap_sym_expr(semantics.SymBin("-", la, _neg_r, l_bits))
+                        elif mn == "add" and (_neg_l := _unwrap_twos_neg(la)) is not None:
+                            new_ast_r = _cap_sym_expr(semantics.SymBin("-", ra, _neg_l, l_bits))
+                        else:
+                            new_ast_r = _cap_sym_expr(semantics.SymBin(ast_op, la, ra, l_bits))
+                        if mn in ("xor", "and", "or"):
+                            state.cf_val = 0
+                            state.cf_ast = semantics.SymConst(0, 1)
+                        elif mn == "add":
+                            state.cf_val = None
+                            state.cf_ast = _sym_carry_add(la, ra, l_bits)
+                        elif mn == "sub":
+                            state.cf_val = None
+                            state.cf_ast = _sym_borrow_sub(la, ra, l_bits)
+                        else:
+                            sh_m_reg = 0x3F if l_bits >= 64 else 0x1F
+                            if isinstance(rv, int) and (rk := (rv & sh_m_reg)) > 0:
+                                state.cf_val = None
+                                if mn in ("shl", "sal") and rk <= l_bits:
+                                    state.cf_ast = _cap_sym_expr(
+                                        semantics.SymBin("&", semantics.SymBin(">>", la, semantics.SymConst(l_bits - rk, l_bits), l_bits), semantics.SymConst(1, l_bits), l_bits)
+                                    )
+                                elif mn in ("shr", "sar") and rk <= l_bits:
+                                    state.cf_ast = _cap_sym_expr(
+                                        semantics.SymBin("&", semantics.SymBin(">>", la, semantics.SymConst(rk - 1, l_bits), l_bits), semantics.SymConst(1, l_bits), l_bits)
+                                    )
+                                else:
+                                    state.cf_ast = None
+                            elif not isinstance(rv, int):
+                                state.cf_val = None
+                                state.cf_ast = None
+                    if new_ast_r is not None:
+                        _write_reg_ast_arch(state.regs_ast, ops[0], new_ast_r, t_arch)
+                        if not (isinstance(la, semantics.SymConst) and isinstance(ra, semantics.SymConst)) and not in_table_rel_dispatch:
+                            state.last_symbolic_alu = new_ast_r
+                            if mn in ("add", "sub", "xor", "and", "or"):
+                                state.last_flag_info = _make_flag_info(mn, la, ra, new_ast_r, l_bits)
+        elif mn in ("shld", "shrd") and len(ops) == 3:
+            rv_s, _ = semantics._conc_read_reg(state.regs_c, ops[1], t_arch)
+            ra_s = _read_op_ast(ops[1], state, t_arch)
+            cv_s, _ = semantics._conc_read_reg(state.regs_c, ops[2], t_arch) if "[" not in ops[2] else (None, 8)
+            if cv_s is None:
+                cv_s = semantics._parse_int_tok(ops[2])
+            if "[" in ops[0]:
+                addr_sh = semantics._conc_eval_addr(ops[0], state.regs_c, ins.rva, ins.size, eff_base, t_arch)
+                if isinstance(addr_sh, int) and _is_stack_addr(addr_sh, state.regs_c, state.vsp_rf, state.stack_range):
+                    w_sh = 16 if ("word" in ops[0].lower() and "dword" not in ops[0].lower() and "qword" not in ops[0].lower()) else (32 if "dword" in ops[0].lower() else full_bits)
+                    cur_sh = state.mem_ast.get(addr_sh)
+                    if cur_sh is None:
+                        cm_sh = state.mem_c.get(addr_sh)
+                        cur_sh = semantics.SymConst(cm_sh, w_sh) if isinstance(cm_sh, int) else semantics.SymVar(f"STACK_0x{addr_sh:X}", w_sh)
+                    cur_sh = _fit_sym_width(cur_sh, w_sh)
+                    ra_sh = _fit_sym_width(ra_s, w_sh)
+                    if isinstance(state.mem_c.get(addr_sh), int) and isinstance(rv_s, int) and isinstance(cv_s, int):
+                        m_mask = (1 << w_sh) - 1
+                        sh_m = 0x3F if w_sh >= 64 else 0x1F
+                        rk = cv_s & sh_m
+                        lv_u = int(state.mem_c[addr_sh]) & m_mask  # type: ignore[arg-type]
+                        rv_u = rv_s & m_mask
+                        k = rk % w_sh
+                        if k == 0:
+                            sub_sh = lv_u
+                        elif mn == "shld":
+                            sub_sh = ((lv_u << k) | (rv_u >> (w_sh - k))) & m_mask
+                            state.cf_val = (lv_u >> (w_sh - k)) & 1
+                            state.cf_ast = semantics.SymConst(state.cf_val, 1)
+                        else:
+                            sub_sh = ((lv_u >> k) | (rv_u << (w_sh - k))) & m_mask
+                            state.cf_val = (lv_u >> (k - 1)) & 1
+                            state.cf_ast = semantics.SymConst(state.cf_val, 1)
+                        new_mc = (int(state.mem_c[addr_sh]) & ~m_mask) | sub_sh  # type: ignore[arg-type]
+                        state.mem_c[addr_sh] = new_mc
+                        state.mem_ast[addr_sh] = semantics.SymConst(new_mc, full_bits if w_sh < full_bits else w_sh)
+                    else:
+                        state.mem_c[addr_sh] = None
+                        sym_sh, cf_sh = _build_sym_shld_shrd(mn, cur_sh, ra_sh, cv_s, w_sh)
+                        out_sh = sym_sh if sym_sh is not None else semantics.SymVar(f"{mn.upper()}_{step}", w_sh)
+                        state.mem_ast[addr_sh] = out_sh
+                        state.cf_val = None
+                        state.cf_ast = cf_sh
+                        if not isinstance(out_sh, semantics.SymConst) and not in_table_rel_dispatch:
+                            state.last_symbolic_alu = out_sh
+            else:
+                lv_s, l_bits = semantics._conc_read_reg(state.regs_c, ops[0], t_arch)
+                la_s = _fit_sym_width(_read_op_ast(ops[0], state, t_arch), l_bits)
+                ra_sh = _fit_sym_width(ra_s, l_bits)
+                d_rf = core._root_fam(ops[0].lower())
+                if d_rf:
+                    state.regs_sym.pop(d_rf, None)
+                if isinstance(lv_s, int) and isinstance(rv_s, int) and isinstance(cv_s, int):
+                    b_mask = (1 << l_bits) - 1
+                    sh_m = 0x3F if l_bits >= 64 else 0x1F
+                    rk = cv_s & sh_m
+                    lv_u = lv_s & b_mask
+                    rv_u = rv_s & b_mask
+                    k = rk % l_bits
+                    if k == 0:
+                        res_sh = lv_u
+                    elif mn == "shld":
+                        res_sh = ((lv_u << k) | (rv_u >> (l_bits - k))) & b_mask
+                        state.cf_val = (lv_u >> (l_bits - k)) & 1
+                        state.cf_ast = semantics.SymConst(state.cf_val, 1)
+                    else:
+                        res_sh = ((lv_u >> k) | (rv_u << (l_bits - k))) & b_mask
+                        state.cf_val = (lv_u >> (k - 1)) & 1
+                        state.cf_ast = semantics.SymConst(state.cf_val, 1)
+                    semantics._conc_write_reg(state.regs_c, ops[0], res_sh, t_arch)
+                    _write_reg_ast_arch(state.regs_ast, ops[0], semantics.SymConst(res_sh, l_bits), t_arch)
+                else:
+                    semantics._conc_write_reg(state.regs_c, ops[0], None, t_arch)
+                    sym_sh, cf_sh = _build_sym_shld_shrd(mn, la_s, ra_sh, cv_s, l_bits)
+                    out_sh = sym_sh if sym_sh is not None else semantics.SymVar(f"{mn.upper()}_{step}", l_bits)
+                    _write_reg_ast_arch(state.regs_ast, ops[0], out_sh, t_arch)
+                    state.cf_val = None
+                    state.cf_ast = cf_sh
+                    if not isinstance(out_sh, semantics.SymConst) and not in_table_rel_dispatch:
+                        state.last_symbolic_alu = out_sh
         elif mn in ("not", "neg", "inc", "dec", "bswap") and len(ops) == 1:
             if "[" in ops[0]:
                 addr = semantics._conc_eval_addr(ops[0], state.regs_c, ins.rva, ins.size, eff_base, t_arch)
@@ -1332,6 +2345,9 @@ def _execute_single_handler(
                     if isinstance(state.mem_c.get(addr), int):
                         cur_m = int(state.mem_c[addr])  # type: ignore[arg-type]
                         m_mask = (1 << w_m) - 1
+                        if mn == "neg":
+                            state.cf_val = 0 if (cur_m & m_mask) == 0 else 1
+                            state.cf_ast = semantics.SymConst(state.cf_val, 1)
                         sub_m = (~cur_m if mn == "not" else (-cur_m if mn == "neg" else (cur_m + 1 if mn == "inc" else cur_m - 1))) & m_mask
                         new_mc = (cur_m & ~m_mask) | sub_m
                         state.mem_c[addr] = new_mc
@@ -1339,14 +2355,18 @@ def _execute_single_handler(
                     else:
                         state.mem_c[addr] = None
                         if mn in ("not", "neg"):
-                            u_ast = semantics.simplify_sym(semantics.SymUnary("~" if mn == "not" else "-", cur_ast, w_m))
+                            u_ast = _cap_sym_expr(semantics.SymUnary("~" if mn == "not" else "-", cur_ast, w_m))
                         elif mn in ("inc", "dec"):
-                            u_ast = semantics.simplify_sym(semantics.SymBin("+" if mn == "inc" else "-", cur_ast, semantics.SymConst(1, w_m), w_m))
+                            u_ast = _cap_sym_expr(semantics.SymBin("+" if mn == "inc" else "-", cur_ast, semantics.SymConst(1, w_m), w_m))
                         else:
                             u_ast = cur_ast
+                        if mn == "neg":
+                            state.cf_val = None
+                            state.cf_ast = _sym_borrow_sub(semantics.SymConst(0, w_m), cur_ast, w_m)
                         state.mem_ast[addr] = u_ast
-                        if mn != "not" and not isinstance(u_ast, semantics.SymConst):
+                        if mn in ("neg", "inc", "dec") and not isinstance(u_ast, semantics.SymConst) and not in_table_rel_dispatch:
                             state.last_symbolic_alu = u_ast
+                            state.last_flag_info = _make_flag_info(mn, cur_ast, None, u_ast, w_m)
             else:
                 lv, l_bits = semantics._conc_read_reg(state.regs_c, ops[0], t_arch)
                 la = _fit_sym_width(_read_op_ast(ops[0], state, t_arch), l_bits)
@@ -1358,6 +2378,8 @@ def _execute_single_handler(
                     if mn == "not":
                         res_v = (~lv) & b_mask
                     elif mn == "neg":
+                        state.cf_val = 0 if (lv & b_mask) == 0 else 1
+                        state.cf_ast = semantics.SymConst(state.cf_val, 1)
                         res_v = (-lv) & b_mask
                     elif mn == "inc":
                         res_v = (lv + 1) & b_mask
@@ -1370,21 +2392,135 @@ def _execute_single_handler(
                 else:
                     semantics._conc_write_reg(state.regs_c, ops[0], None, t_arch)
                     if mn in ("not", "neg"):
-                        u_ast = semantics.simplify_sym(semantics.SymUnary("~" if mn == "not" else "-", la, l_bits))
+                        u_ast = _cap_sym_expr(semantics.SymUnary("~" if mn == "not" else "-", la, l_bits))
                     elif mn in ("inc", "dec"):
-                        u_ast = semantics.simplify_sym(semantics.SymBin("+" if mn == "inc" else "-", la, semantics.SymConst(1, l_bits), l_bits))
+                        u_ast = _cap_sym_expr(semantics.SymBin("+" if mn == "inc" else "-", la, semantics.SymConst(1, l_bits), l_bits))
                     else:
                         u_ast = la
+                    if mn == "neg":
+                        state.cf_val = None
+                        state.cf_ast = _sym_borrow_sub(semantics.SymConst(0, l_bits), la, l_bits)
                     _write_reg_ast_arch(state.regs_ast, ops[0], u_ast, t_arch)
-                    if mn != "not" and not isinstance(u_ast, semantics.SymConst):
+                    if mn in ("neg", "inc", "dec") and not isinstance(u_ast, semantics.SymConst) and not in_table_rel_dispatch:
                         state.last_symbolic_alu = u_ast
-        elif mn in ("adc", "sbb") and len(ops) == 2 and "[" not in ops[0]:
-            _, l_bits = semantics._conc_read_reg(state.regs_c, ops[0], t_arch)
-            d_rf = core._root_fam(ops[0].lower())
-            if d_rf:
-                state.regs_sym.pop(d_rf, None)
-            semantics._conc_write_reg(state.regs_c, ops[0], None, t_arch)
-            _write_reg_ast_arch(state.regs_ast, ops[0], semantics.SymVar(f"CARRY_{step}", l_bits), t_arch)
+                        state.last_flag_info = _make_flag_info(mn, la, None, u_ast, l_bits)
+        elif mn in ("adc", "sbb") and len(ops) == 2:
+            if "[" in ops[0]:
+                addr_c = semantics._conc_eval_addr(ops[0], state.regs_c, ins.rva, ins.size, eff_base, t_arch)
+                rv_c2, _ = semantics._conc_read_reg(state.regs_c, ops[1], t_arch)
+                if rv_c2 is None:
+                    rv_c2 = semantics._parse_int_tok(ops[1])
+                ra_c2 = _read_op_ast(ops[1], state, t_arch)
+                if isinstance(addr_c, int) and _is_stack_addr(addr_c, state.regs_c, state.vsp_rf, state.stack_range):
+                    w_mc = 8 if "byte" in ops[0].lower() else (16 if "word" in ops[0].lower() and "dword" not in ops[0].lower() and "qword" not in ops[0].lower() else (32 if "dword" in ops[0].lower() else full_bits))
+                    cur_mc = state.mem_c.get(addr_c)
+                    cur_ma = state.mem_ast.get(addr_c)
+                    if cur_ma is None:
+                        cur_ma = semantics.SymConst(cur_mc, w_mc) if isinstance(cur_mc, int) else semantics.SymVar(f"STACK_0x{addr_c:X}", w_mc)
+                    cur_ma = _fit_sym_width(cur_ma, w_mc)
+                    ra_mw = _fit_sym_width(ra_c2, w_mc)
+                    m_mask = (1 << w_mc) - 1
+                    if isinstance(cur_mc, int) and isinstance(rv_c2, int) and state.cf_val is not None:
+                        lv_u = cur_mc & m_mask
+                        rv_u = rv_c2 & m_mask
+                        cin = state.cf_val & 1
+                        if mn == "adc":
+                            tot = lv_u + rv_u + cin
+                            sub_mc = tot & m_mask
+                            state.cf_val = 1 if tot > m_mask else 0
+                        else:
+                            sub_mc = (lv_u - rv_u - cin) & m_mask
+                            state.cf_val = 1 if lv_u < (rv_u + cin) else 0
+                        state.cf_ast = semantics.SymConst(state.cf_val, 1)
+                        new_mc = (cur_mc & ~m_mask) | sub_mc
+                        state.mem_c[addr_c] = new_mc
+                        state.mem_ast[addr_c] = semantics.SymConst(new_mc, full_bits if w_mc < full_bits else w_mc)
+                    elif state.cf_val is not None or state.cf_ast is not None:
+                        state.mem_c[addr_c] = None
+                        c_term = semantics.SymConst(state.cf_val, w_mc) if state.cf_val is not None else _fit_sym_width(state.cf_ast, w_mc)  # type: ignore[arg-type]
+                        base_op = "+" if mn == "adc" else "-"
+                        new_ma = _cap_sym_expr(semantics.SymBin(base_op, semantics.SymBin(base_op, cur_ma, ra_mw, w_mc), c_term, w_mc))
+                        state.mem_ast[addr_c] = new_ma
+                        state.cf_val = None
+                        state.cf_ast = None
+                    else:
+                        state.mem_c[addr_c] = None
+                        state.mem_ast[addr_c] = semantics.SymVar(f"CARRY_{step}", w_mc)
+                        state.cf_val = None
+                        state.cf_ast = None
+            else:
+                lv_c2, l_bits = semantics._conc_read_reg(state.regs_c, ops[0], t_arch)
+                la_c2 = _fit_sym_width(_read_op_ast(ops[0], state, t_arch), l_bits)
+                if "[" in ops[1]:
+                    addr_r2 = semantics._conc_eval_addr(ops[1], state.regs_c, ins.rva, ins.size, eff_base, t_arch)
+                    if isinstance(addr_r2, int) and _is_stack_addr(addr_r2, state.regs_c, state.vsp_rf, state.stack_range):
+                        rv_c2 = state.mem_c.get(addr_r2)
+                        ra_m2 = state.mem_ast.get(addr_r2)
+                        ra_c2 = _fit_sym_width(ra_m2, l_bits) if ra_m2 is not None else (semantics.SymConst(rv_c2, l_bits) if isinstance(rv_c2, int) else semantics.SymVar(f"STACK_0x{addr_r2:X}", l_bits))
+                    else:
+                        rv_c2 = None
+                        ra_c2 = semantics.SymMem(_eval_sym_addr(ops[1], state, ins.rva, ins.size, eff_base, t_arch), l_bits)
+                else:
+                    rv_c2, _ = semantics._conc_read_reg(state.regs_c, ops[1], t_arch)
+                    if rv_c2 is None:
+                        rv_c2 = semantics._parse_int_tok(ops[1])
+                    ra_c2 = _fit_sym_width(_read_op_ast(ops[1], state, t_arch), l_bits)
+                same_reg = (mn == "sbb") and (ops[0].strip().lower() == ops[1].strip().lower())
+                d_rf = core._root_fam(ops[0].lower())
+                if d_rf:
+                    state.regs_sym.pop(d_rf, None)
+                b_mask = (1 << l_bits) - 1
+                if state.cf_val is not None and (same_reg or (isinstance(lv_c2, int) and isinstance(rv_c2, int))):
+                    cin = state.cf_val & 1
+                    if same_reg:
+                        res_c2 = (-cin) & b_mask
+                        new_cf = cin
+                    elif mn == "adc":
+                        tot = (int(lv_c2) & b_mask) + (int(rv_c2) & b_mask) + cin  # type: ignore[arg-type]
+                        res_c2 = tot & b_mask
+                        new_cf = 1 if tot > b_mask else 0
+                    else:
+                        lv_u = int(lv_c2) & b_mask  # type: ignore[arg-type]
+                        rv_u = int(rv_c2) & b_mask  # type: ignore[arg-type]
+                        res_c2 = (lv_u - rv_u - cin) & b_mask
+                        new_cf = 1 if lv_u < (rv_u + cin) else 0
+                    state.cf_val = new_cf
+                    state.cf_ast = semantics.SymConst(new_cf, 1)
+                    semantics._conc_write_reg(state.regs_c, ops[0], res_c2, t_arch)
+                    _write_reg_ast_arch(state.regs_ast, ops[0], semantics.SymConst(res_c2, l_bits), t_arch)
+                elif state.cf_val is not None or state.cf_ast is not None:
+                    semantics._conc_write_reg(state.regs_c, ops[0], None, t_arch)
+                    c_term = semantics.SymConst(state.cf_val, l_bits) if state.cf_val is not None else _fit_sym_width(state.cf_ast, l_bits)  # type: ignore[arg-type]
+                    if same_reg:
+                        new_a2 = _cap_sym_expr(semantics.SymUnary("-", c_term, l_bits))
+                        # `sbb r, r` preserves CF (`r - r - CF` borrows iff `CF == 1`)!
+                        prev_cf = state.cf_ast if state.cf_ast is not None else semantics.SymConst(int(state.cf_val), 1)  # type: ignore[arg-type]
+                        state.cf_val = None
+                        state.cf_ast = prev_cf
+                    elif mn == "adc":
+                        ab_sum = semantics.SymBin("+", la_c2, ra_c2, l_bits)
+                        new_a2 = _cap_sym_expr(semantics.SymBin("+", ab_sum, c_term, l_bits))
+                        if state.cf_val == 0:
+                            state.cf_ast = _sym_carry_add(la_c2, ra_c2, l_bits)
+                        else:
+                            state.cf_ast = None
+                        state.cf_val = None
+                    else:
+                        ab_diff = semantics.SymBin("-", la_c2, ra_c2, l_bits)
+                        new_a2 = _cap_sym_expr(semantics.SymBin("-", ab_diff, c_term, l_bits))
+                        if state.cf_val == 0:
+                            state.cf_ast = _sym_borrow_sub(la_c2, ra_c2, l_bits)
+                        else:
+                            state.cf_ast = None
+                        state.cf_val = None
+                    _write_reg_ast_arch(state.regs_ast, ops[0], new_a2, t_arch)
+                    if not isinstance(new_a2, semantics.SymConst) and not in_table_rel_dispatch:
+                        state.last_symbolic_alu = new_a2
+                else:
+                    semantics._conc_write_reg(state.regs_c, ops[0], None, t_arch)
+                    _write_reg_ast_arch(state.regs_ast, ops[0], semantics.SymVar(f"CARRY_{step}", l_bits), t_arch)
+                    state.cf_val = None
+                    state.cf_ast = None
 
     # If a true `VJMP` rotated VM registers, refresh `(pcode_rf, vsp_rf, crypt_rf)` dynamically
     if h_arch == "VJMP" and vip_loaded_from_vsp:
@@ -1401,11 +2537,13 @@ def _execute_single_handler(
         c_chain = lift.cryptor
         cand_vip = c_chain.get("vip_reg")
         if cand_vip and cand_vip not in ("esp", state.vsp_rf):
-            state.pcode_rf = cand_vip
+            vv_c = state.regs_c.get(cand_vip)
+            if vv_c is None or _va_to_rva(vv_c, eff_base, sample) is not None:
+                state.pcode_rf = cand_vip
         else:
             # `VJMP` begins with `mov new_vip, [vsp]` before `mov op, [new_vip]`; skip `[vsp]`!
             for ins_v in liv.surviving_insns:
-                if ins_v.mnemonic.lower() in ("mov", "movzx", "movsx") and "[" in ins_v.op_str:
+                if ins_v.mnemonic.lower() in ("mov", "movzx", "movsx", "movsxd") and "[" in ins_v.op_str:
                     parts_v = ins_v.op_str.split(",")
                     if len(parts_v) == 2 and "[" in parts_v[1]:
                         inner_v = parts_v[1][parts_v[1].find("[") + 1 : parts_v[1].rfind("]")].strip().lower()
@@ -1420,7 +2558,14 @@ def _execute_single_handler(
             getattr(st, "updates_crypt_key", False)
             for st in (c_chain.get("_steps_obj") or ())
         )
-        if has_real_key_upd and cand_crypt and cand_crypt not in ("esp", state.vsp_rf, state.pcode_rf):
+        if (
+            cand_vip
+            and cand_vip not in ("esp", state.vsp_rf)
+            and cand_vip == state.pcode_rf
+            and has_real_key_upd
+            and cand_crypt
+            and cand_crypt not in ("esp", state.vsp_rf, state.pcode_rf)
+        ):
             state.crypt_rf = cand_crypt
 
     vip_after: int | None = None
@@ -1700,24 +2845,65 @@ def _resolve_vjcc_fork(
     if len(forks) != 2 or selector_ast is None:
         return None
 
-    # Identify underlying symbolic condition (map `FLAGS_k` back to the ALU comparison!)
+    # Identify underlying relational or boolean symbolic condition from EFLAGS provenance
+    rel_res = classify_eflags_relation(
+        selector_ast,
+        forks[0][3],
+        forks[1][3],
+        post_state.flag_origins_detail,
+    )
+    if rel_res is not None:
+        rel_op, lhs_ast, rhs_ast = rel_res
+        # Canonicalize `!=` to `==` by ordering the `==` (`ZF=1`) arm as `forks[0]`
+        if rel_op == "!=":
+            forks = [forks[1], forks[0]]
+            rel_op = "=="
+        lhs_s = semantics.simplify_sym(lhs_ast)
+        rhs_s = semantics.simplify_sym(rhs_ast)
+        cond_ast = semantics.simplify_sym(
+            lhs_s
+            if (isinstance(rhs_s, semantics.SymConst) and rhs_s.val == 0)
+            else semantics.SymBin("-", lhs_s, _fit_sym_width(rhs_s, lhs_s.bits), lhs_s.bits)
+        )
+        lhs_str = lhs_s.render()
+        rhs_str = rhs_s.render()
+        solver_info = (
+            solve_relational_condition(rel_op, lhs_s, rhs_s)
+            if solve_constraints
+            else {
+                "condition": f"({lhs_str}) {rel_op} {rhs_str}",
+                "condition_op": rel_op,
+                "lhs_expr": lhs_str,
+                "rhs_expr": rhs_str,
+            }
+        )
+        return {
+            "selector_expr": semantics.simplify_sym(selector_ast).render(),
+            "condition_expr": semantics.simplify_sym(cond_ast).render(),
+            "condition_op": rel_op,
+            "lhs_expr": lhs_str,
+            "rhs_expr": rhs_str,
+            "is_relational": True,
+            "_lhs_ast": lhs_s,
+            "_rhs_ast": rhs_s,
+            "solver": solver_info,
+            "branches": forks,
+        }
+
+    # Non-relational fallback: map `FLAGS_k` back to the ALU expression or `selector_ast - val_0`
     svars = _collect_sym_vars(selector_ast)
-    cond_ast: semantics.SymExpr | None = None
+    cond_ast_fb: semantics.SymExpr | None = None
     flag_var_name: str | None = None
     for vn in svars:
         if vn in post_state.flag_origins:
-            cond_ast = post_state.flag_origins[vn]
+            cond_ast_fb = post_state.flag_origins[vn]
             flag_var_name = vn
             break
-    if cond_ast is None:
-        # Express condition directly as `selector_ast - val_0` (== 0 for branch 0, != 0 for branch 1)
-        cond_ast = semantics.simplify_sym(
+    if cond_ast_fb is None:
+        cond_ast_fb = semantics.simplify_sym(
             semantics.SymBin("-", selector_ast, semantics.SymConst(forks[0][3], selector_ast.bits), selector_ast.bits)
         )
     elif flag_var_name is not None:
-        # Verify exact x86 Zero Flag (`ZF`, bit 6 = 0x40) polarity:
-        # `cmp a, b` / `test a, b` sets `ZF = 1` iff `cond_ast == 0`, and `ZF = 0` iff `cond_ast != 0`.
-        # Ensure `forks[0]` is ALWAYS the branch taken when `cond_ast == 0` (`ZF = 1`)!
         env_zf1 = {k: (0x40 if k == flag_var_name else 0) for k in svars}
         env_zf0 = {k: 0 for k in svars}
         val_zf1 = _eval_sym_with_env(selector_ast, env_zf1)
@@ -1726,10 +2912,19 @@ def _resolve_vjcc_fork(
             if val_zf1 == forks[1][3] and val_zf0 == forks[0][3]:
                 forks = [forks[1], forks[0]]
 
-    solver_info = semantics.solve_sym_condition(cond_ast) if solve_constraints else {"condition": cond_ast.render()}
+    cond_fb_s = semantics.simplify_sym(cond_ast_fb)
+    cond_fb_str = cond_fb_s.render()
+    zero_fb = semantics.SymConst(0, cond_fb_s.bits)
+    solver_info = semantics.solve_sym_condition(cond_fb_s) if solve_constraints else {"condition": cond_fb_str}
     return {
         "selector_expr": semantics.simplify_sym(selector_ast).render(),
-        "condition_expr": semantics.simplify_sym(cond_ast).render(),
+        "condition_expr": cond_fb_str,
+        "condition_op": "==",
+        "lhs_expr": cond_fb_str,
+        "rhs_expr": "0",
+        "is_relational": False,
+        "_lhs_ast": cond_fb_s,
+        "_rhs_ast": zero_fb,
         "solver": solver_info,
         "branches": forks,
     }
@@ -1896,18 +3091,23 @@ def trace_bytecode_cfg(
                     profile=_prof,
                 )
                 if fork_res is not None:
+                    c_op = str(fork_res.get("condition_op") or "==")
+                    lhs_e = str(fork_res.get("lhs_expr") or fork_res["condition_expr"])
+                    rhs_e = str(fork_res.get("rhs_expr") or "0")
+                    inv_op = _INVERT_REL_OP.get(c_op, "!=")
+                    cond_disp = f"({lhs_e}) {c_op} {rhs_e}"
                     blk_insns.append(
                         VmInstruction(
                             step=vm_ins.step,
                             handler_rva=vm_ins.handler_rva,
                             archetype="VJCC",
                             confidence="HIGH",
-                            formula=f"VJCC({fork_res['condition_expr']})",
+                            formula=f"VJCC({cond_disp})",
                             vip_rva_before=vm_ins.vip_rva_before,
                             vip_rva_after=None,
                             crypt_key_after=None,
                             bytecode_bytes_consumed=0,
-                            folded_ir=f"if ({fork_res['condition_expr']})",
+                            folded_ir=f"if {cond_disp}",
                         )
                     )
                     blk_stop = "vjcc_two_way"
@@ -1926,7 +3126,7 @@ def trace_bytecode_cfg(
                             truncated_by_max_blocks = True
                         b_targets.append(t_bid)
                         kind_lbl = f"vjcc_branch_{br_idx}"
-                        cond_lbl = f"({fork_res['condition_expr']}) == 0" if br_idx == 0 else f"({fork_res['condition_expr']}) != 0"
+                        cond_lbl = f"({lhs_e}) {c_op if br_idx == 0 else inv_op} {rhs_e}"
                         blk_succs.append({
                             "target_block": t_bid,
                             "kind": kind_lbl,
@@ -1941,12 +3141,15 @@ def trace_bytecode_cfg(
                             "kind": kind_lbl,
                             "condition": cond_lbl,
                         })
-                    blk_folded.append(f"if ({fork_res['condition_expr']}) == 0 goto {b_targets[0]} else goto {b_targets[1]}")
+                    blk_folded.append(f"if ({lhs_e}) {c_op} {rhs_e} goto {b_targets[0]} else goto {b_targets[1]}")
                     branch_conditions.append({
                         "block_id": bid,
                         "handler_rva": f"0x{cur_rva:X}",
                         "selector_expr": fork_res["selector_expr"],
                         "condition_expr": fork_res["condition_expr"],
+                        "condition_op": c_op,
+                        "lhs_expr": lhs_e,
+                        "rhs_expr": rhs_e,
                         "branch_0_block": b_targets[0],
                         "branch_1_block": b_targets[1],
                         "solver": fork_res["solver"],
@@ -2349,6 +3552,11 @@ def replay_guided_trace(
                     "handler_rva": cur_rva,
                     "vip_rva": ts_vip,
                     "condition_expr": fork_res["condition_expr"],
+                    "condition_op": fork_res.get("condition_op", "=="),
+                    "lhs_expr": fork_res.get("lhs_expr", fork_res["condition_expr"]),
+                    "rhs_expr": fork_res.get("rhs_expr", "0"),
+                    "_lhs_ast": fork_res.get("_lhs_ast"),
+                    "_rhs_ast": fork_res.get("_rhs_ast"),
                     "selector_expr": fork_res["selector_expr"],
                     "solver": fork_res["solver"],
                     "branch_0": {"key": brs[0][3], "next_h": brs[0][1], "next_vip": brs[0][0].vip_rva_after},
@@ -2393,20 +3601,68 @@ def replay_guided_trace(
                         and any((nh, nv) != (taken_next_h, taken_next_vip) for _, nh, nv in valid_targets)
                         and not all((nh, nv) in trace_node_set for _, nh, nv in valid_targets)
                     ):
-                        # Derive best-effort condition from most recent symbolic ALU comparison if present
-                        cond_fb = (
-                            semantics.simplify_sym(state.last_symbolic_alu).render()
-                            if state.last_symbolic_alu is not None
-                            else f"opaque_cond_0x{raw_step:X}"
+                        # Attempt relational recovery if pre-VJMP stack slot or recent flag info carries symbolic provenance
+                        fb_sel_ast = pre_snap.mem_ast.get(vsp_slot)
+                        fb_rel = (
+                            classify_eflags_relation(
+                                fb_sel_ast,
+                                valid_targets[0][0],
+                                valid_targets[1][0],
+                                state.flag_origins_detail,
+                            )
+                            if (fb_sel_ast is not None and not isinstance(fb_sel_ast, semantics.SymConst))
+                            else None
                         )
+                        if fb_rel is not None:
+                            fb_op, fb_lhs_a, fb_rhs_a = fb_rel
+                            if fb_op == "!=":
+                                valid_targets = [valid_targets[1], valid_targets[0]]
+                                fb_op = "=="
+                            fb_lhs_s = semantics.simplify_sym(fb_lhs_a)
+                            fb_rhs_s = semantics.simplify_sym(fb_rhs_a)
+                            cond_fb = semantics.simplify_sym(
+                                semantics.SymBin("-", fb_lhs_s, _fit_sym_width(fb_rhs_s, fb_lhs_s.bits), fb_lhs_s.bits)
+                            ).render()
+                            fb_lhs_str = fb_lhs_s.render()
+                            fb_rhs_str = fb_rhs_s.render()
+                            fb_solver = (
+                                solve_relational_condition(fb_op, fb_lhs_s, fb_rhs_s)
+                                if solve_constraints
+                                else {"solver_available": False, "condition": f"({fb_lhs_str}) {fb_op} {fb_rhs_str}"}
+                            )
+                        else:
+                            fb_op = "=="
+                            if state.last_flag_info is not None and state.last_flag_info.get("kind") in ("cmp", "sub"):
+                                fb_lhs_s = semantics.simplify_sym(state.last_flag_info["lhs"])
+                                fb_rhs_s = semantics.simplify_sym(state.last_flag_info["rhs"])
+                                cond_fb = semantics.simplify_sym(state.last_flag_info["expr"]).render()
+                                fb_lhs_str = fb_lhs_s.render()
+                                fb_rhs_str = fb_rhs_s.render()
+                            else:
+                                cond_fb = (
+                                    semantics.simplify_sym(state.last_symbolic_alu).render()
+                                    if state.last_symbolic_alu is not None
+                                    else f"opaque_cond_0x{raw_step:X}"
+                                )
+                                fb_lhs_s = None
+                                fb_rhs_s = None
+                                fb_lhs_str = cond_fb
+                                fb_rhs_str = "0"
+                            fb_solver = {"solver_available": False, "condition": cond_fb}
+
                         vjcc_sites.append({
                             "trace_idx": idx,
                             "raw_step": raw_step,
                             "handler_rva": cur_rva,
                             "vip_rva": ts_vip,
                             "condition_expr": cond_fb,
-                            "selector_expr": cond_fb,
-                            "solver": {"solver_available": False, "condition": cond_fb},
+                            "condition_op": fb_op,
+                            "lhs_expr": fb_lhs_str,
+                            "rhs_expr": fb_rhs_str,
+                            "_lhs_ast": fb_lhs_s,
+                            "_rhs_ast": fb_rhs_s,
+                            "selector_expr": fb_sel_ast.render() if (fb_sel_ast is not None and not isinstance(fb_sel_ast, semantics.SymConst)) else cond_fb,
+                            "solver": fb_solver,
                             "branch_0": {"key": valid_targets[0][0], "next_h": valid_targets[0][1], "next_vip": valid_targets[0][2]},
                             "branch_1": {"key": valid_targets[1][0], "next_h": valid_targets[1][1], "next_vip": valid_targets[1][2]},
                             "taken_next": (taken_next_h, taken_next_vip),

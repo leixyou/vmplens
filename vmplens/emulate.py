@@ -958,13 +958,20 @@ def _run_unicorn_path(
     minidump_ctx: MinidumpContext | None = None,
     reg_overrides: dict[str, int] | None = None,
     mem_overrides: dict[int, bytes] | None = None,
-    force_vjcc_at_step: tuple[int, int] | None = None,  # `(raw_step_seq, forced_vsp_key)`
+    force_vjcc_at_step: tuple[int, int] | None = None,  # legacy single `(raw_step_seq, forced_vsp_key)`
     max_insns: int = 250_000,
     enter_rva: int | None = None,
     handler_cache: dict[tuple[int, core.Arch], tuple[list[core.Block], semantics.LivenessResult, semantics.HandlerLiftResult]] | None = None,
+    force_vjcc_steps: tuple[tuple[int, int], ...] = (),
 ) -> _SingleRunResult:
     import unicorn as uc
     import unicorn.x86_const as x86
+
+    force_map: dict[int, int] = {}
+    if force_vjcc_at_step is not None:
+        force_map[int(force_vjcc_at_step[0])] = int(force_vjcc_at_step[1])
+    for f_st, f_k in force_vjcc_steps:
+        force_map[int(f_st)] = int(f_k)
 
     is_64 = t_arch is core.Arch.X64
     word_size = 8 if is_64 else 4
@@ -1347,7 +1354,10 @@ def _run_unicorn_path(
         "crypt_rf": crypt_rf,
         "prev_was_vjmp_lift": None,
         "active_interior_ranges": (),
-        "last_stack_snap": {},
+        "known_stack_mem": {},
+        "prev_visit_key": None,
+        "recorded_edges": set(),
+        "seen_vjmp_top_words": {},
         "recent_vsp_words": deque(maxlen=8),
         "in_seh_handler": False,
         "seh_handler_esp": None,
@@ -1963,49 +1973,95 @@ def _run_unicorn_path(
                                 lift_h = semantics.lift_handler_blocks(blks_h, sample=lift_sample, start_rva=rva)
                                 local_h_cache[h_ck] = (blks_h, liv_h, lift_h)
 
-                    # Refresh `(vsp_rf, pcode_rf, crypt_rf)` dynamically if the preceding handler was a rotating `VJMP`!
+                    # Refresh `(vsp_rf, pcode_rf, crypt_rf)` dynamically ONLY if the preceding handler truly loaded/rotated `VIP`!
                     if state_box["prev_was_vjmp_lift"] is not None:
-                        prev_liv, prev_lift = state_box["prev_was_vjmp_lift"]
+                        prev_liv, prev_lift, prev_pcode_rf, prev_vip_va = state_box["prev_was_vjmp_lift"]
                         state_box["prev_was_vjmp_lift"] = None
                         cur_vsp = state_box["vsp_rf"]
-                        if not (
-                            cur_vsp
-                            and cur_vsp != "esp"
-                            and cur_vsp in rf_to_ucreg
-                            and STACK_BASE_VA <= mu.reg_read(rf_to_ucreg[cur_vsp]) < STACK_BASE_VA + STACK_SIZE
-                        ):
-                            for r_nm, u_id in rf_to_ucreg.items():
-                                if r_nm != "esp" and STACK_BASE_VA <= mu.reg_read(u_id) < STACK_BASE_VA + STACK_SIZE:
-                                    cur_vsp = r_nm
-                                    state_box["vsp_rf"] = cur_vsp
-                                    break
-                        c_chain = prev_lift.cryptor if prev_lift else {}
-                        cand_vip = c_chain.get("vip_reg")
-                        if cand_vip and cand_vip not in ("esp", cur_vsp):
-                            state_box["pcode_rf"] = cand_vip
-                        elif prev_liv is not None:
+
+                        # Distinguish a true jumping/rotating `VJMP` from a non-jumping `VSEL` (e.g. signed `<s` stack mux)
+                        # that merely stepped `prev_pcode_rf` sequentially without loading a new VIP!
+                        pcode_written_non_step = False
+                        has_new_vip_fetch = False
+                        if prev_liv is not None:
                             for ins_v in prev_liv.surviving_insns:
-                                if ins_v.mnemonic.lower() in ("mov", "movzx", "movsx") and "[" in ins_v.op_str:
-                                    parts_v = ins_v.op_str.split(",")
-                                    if len(parts_v) == 2 and "[" in parts_v[1]:
-                                        inner_v = parts_v[1][parts_v[1].find("[") + 1 : parts_v[1].rfind("]")].strip().lower()
-                                        rf_v = core._root_fam(inner_v.split("+")[0].split("-")[0].strip())
-                                        if rf_v and rf_v not in ("esp", cur_vsp) and rf_v in rf_to_ucreg:
-                                            if devirt._va_to_rva(mu.reg_read(rf_to_ucreg[rf_v]), eff_base, sample) is not None:
-                                                state_box["pcode_rf"] = rf_v
-                                                break
-                        cand_crypt = c_chain.get("crypt_reg")
-                        has_real_key_upd = any(
-                            getattr(st, "updates_crypt_key", False)
-                            for st in (c_chain.get("_steps_obj") or ())
-                        )
-                        if has_real_key_upd and cand_crypt and cand_crypt not in ("esp", cur_vsp, state_box["pcode_rf"]):
-                            state_box["crypt_rf"] = cand_crypt
+                                mn_v = ins_v.mnemonic.lower()
+                                ops_v = [p.strip() for p in ins_v.op_str.split(",")] if ins_v.op_str else []
+                                if mn_v in ("mov", "movzx", "movsx", "movsxd", "movabs", "pop", "xchg") and ops_v:
+                                    w_targets = ops_v[:2] if mn_v == "xchg" else ops_v[:1]
+                                    for wt in w_targets:
+                                        if "[" not in wt and prev_pcode_rf and core._root_fam(wt.lower()) == prev_pcode_rf:
+                                            pcode_written_non_step = True
+                                if mn_v in ("mov", "movzx", "movsx", "movsxd") and len(ops_v) == 2 and "[" in ops_v[1]:
+                                    inner_v = ops_v[1][ops_v[1].find("[") + 1 : ops_v[1].rfind("]")].strip().lower()
+                                    rf_v = core._root_fam(inner_v.split("+")[0].split("-")[0].strip())
+                                    if rf_v and rf_v not in ("esp", cur_vsp, prev_pcode_rf) and rf_v in rf_to_ucreg:
+                                        if devirt._va_to_rva(mu.reg_read(rf_to_ucreg[rf_v]), eff_base, sample) is not None:
+                                            has_new_vip_fetch = True
+                        seq_stepped_only = False
+                        if (
+                            not pcode_written_non_step
+                            and not has_new_vip_fetch
+                            and prev_pcode_rf
+                            and prev_pcode_rf in rf_to_ucreg
+                            and isinstance(prev_vip_va, int)
+                        ):
+                            now_vip_va = mu.reg_read(rf_to_ucreg[prev_pcode_rf])
+                            if 0 < abs(now_vip_va - prev_vip_va) <= 16 and devirt._va_to_rva(now_vip_va, eff_base, sample) is not None:
+                                seq_stepped_only = True
+
+                        if not seq_stepped_only:
+                            if not (
+                                cur_vsp
+                                and cur_vsp != "esp"
+                                and cur_vsp in rf_to_ucreg
+                                and STACK_BASE_VA <= mu.reg_read(rf_to_ucreg[cur_vsp]) < STACK_BASE_VA + STACK_SIZE
+                            ):
+                                for r_nm, u_id in rf_to_ucreg.items():
+                                    if r_nm != "esp" and STACK_BASE_VA <= mu.reg_read(u_id) < STACK_BASE_VA + STACK_SIZE:
+                                        cur_vsp = r_nm
+                                        state_box["vsp_rf"] = cur_vsp
+                                        break
+                            c_chain = prev_lift.cryptor if prev_lift else {}
+                            cand_vip = c_chain.get("vip_reg")
+                            if (
+                                cand_vip
+                                and cand_vip not in ("esp", cur_vsp)
+                                and cand_vip in rf_to_ucreg
+                                and devirt._va_to_rva(mu.reg_read(rf_to_ucreg[cand_vip]), eff_base, sample) is not None
+                            ):
+                                state_box["pcode_rf"] = cand_vip
+                            elif prev_liv is not None:
+                                for ins_v in prev_liv.surviving_insns:
+                                    if ins_v.mnemonic.lower() in ("mov", "movzx", "movsx", "movsxd") and "[" in ins_v.op_str:
+                                        parts_v = ins_v.op_str.split(",")
+                                        if len(parts_v) == 2 and "[" in parts_v[1]:
+                                            inner_v = parts_v[1][parts_v[1].find("[") + 1 : parts_v[1].rfind("]")].strip().lower()
+                                            rf_v = core._root_fam(inner_v.split("+")[0].split("-")[0].strip())
+                                            if rf_v and rf_v not in ("esp", cur_vsp) and rf_v in rf_to_ucreg:
+                                                if devirt._va_to_rva(mu.reg_read(rf_to_ucreg[rf_v]), eff_base, sample) is not None:
+                                                    state_box["pcode_rf"] = rf_v
+                                                    break
+                            cand_crypt = c_chain.get("crypt_reg")
+                            has_real_key_upd = any(
+                                getattr(st, "updates_crypt_key", False)
+                                for st in (c_chain.get("_steps_obj") or ())
+                            )
+                            if (
+                                cand_vip
+                                and cand_vip not in ("esp", cur_vsp)
+                                and cand_vip == state_box["pcode_rf"]
+                                and has_real_key_upd
+                                and cand_crypt
+                                and cand_crypt not in ("esp", cur_vsp, state_box["pcode_rf"])
+                            ):
+                                state_box["crypt_rf"] = cand_crypt
 
                     cur_pcode_rf = state_box["pcode_rf"]
                     cur_vsp_rf = state_box["vsp_rf"]
                     cur_crypt_rf = state_box["crypt_rf"]
 
+                    vip_va: int | None = None
                     vip_rva = None
                     if cur_pcode_rf and cur_pcode_rf in rf_to_ucreg:
                         vip_va = mu.reg_read(rf_to_ucreg[cur_pcode_rf])
@@ -2034,7 +2090,7 @@ def _run_unicorn_path(
                             if rw not in seen_cw:
                                 seen_cw.add(rw)
                                 vsp_cands.append(rw)
-                        state_box["prev_was_vjmp_lift"] = (liv_h, lift_h)
+                        state_box["prev_was_vjmp_lift"] = (liv_h, lift_h, cur_pcode_rf, vip_va)
 
                     for near_a in (vsp_va, vsp_va + word_size):
                         if _align_down(near_a) in mapped_pages and _align_down(near_a + word_size - 1) in mapped_pages:
@@ -2042,15 +2098,43 @@ def _run_unicorn_path(
                                 struct.unpack(unpack_fmt, bytes(mu.mem_read(near_a, word_size)))[0]
                             )
 
-                    # Predicate Forcing injection matched against monotonic `raw_step` (never freezes inside loops!)
-                    if force_vjcc_at_step is not None and raw_step == force_vjcc_at_step[0]:
-                        forced_key = force_vjcc_at_step[1]
+                    # Predicate Forcing injection matched against monotonic `raw_step` (supports multi-depth chains!)
+                    if raw_step in force_map:
+                        forced_key = force_map[raw_step]
                         if _align_down(vsp_va) in mapped_pages:
                             mu.mem_write(vsp_va, struct.pack(unpack_fmt, forced_key & full_mask))
 
                     visit_key = (rva, vip_rva)
                     visit_counts[visit_key] += 1
-                    if visit_counts[visit_key] <= 4 and len(handler_trace) < 4096:
+                    prev_vkey = state_box["prev_visit_key"]
+                    state_box["prev_visit_key"] = visit_key
+                    edge_key = (prev_vkey, visit_key)
+                    rec_edges: set[Any] = state_box["recorded_edges"]
+                    is_new_edge = edge_key not in rec_edges
+                    is_exit_handler = bool(lift_h is not None and lift_h.archetype == "VM_EXIT")
+                    has_new_vjmp_target = False
+                    if lift_h is not None and lift_h.archetype == "VJMP" and vsp_cands:
+                        seen_tops = state_box["seen_vjmp_top_words"].setdefault(visit_key, set())
+                        if vsp_cands[0] not in seen_tops:
+                            seen_tops.add(vsp_cands[0])
+                            has_new_vjmp_target = True
+
+                    # Loop-safe trace recording: cap repeated interior loop-body visits at 8 while ALWAYS
+                    # recording unseen `(handler_rva, vip_rva)` nodes, unseen transition edges (post-loop exits
+                    # & late conditional branches inside >16..256-iteration loops), new VJMP/VJCC targets,
+                    # SEH resume points, and VM_EXIT!
+                    should_record = (
+                        len(handler_trace) < 16384
+                        and (
+                            visit_counts[visit_key] <= 8
+                            or is_new_edge
+                            or is_exit_handler
+                            or has_new_vjmp_target
+                            or bool(state_box.get("pending_seh_resume_delta"))
+                        )
+                    )
+                    if should_record:
+                        rec_edges.add(edge_key)
                         handler_trace.append((rva, vip_rva, ckey))
                         delta_snap: dict[int, int] | None = None
                         in_synth_stk = STACK_BASE_VA <= sp_va < STACK_BASE_VA + STACK_SIZE
@@ -2086,10 +2170,10 @@ def _run_unicorn_path(
                                     for off_s in range(0, len(raw_stk) - word_size + 1, word_size):
                                         cur_snap[w_lo + off_s] = struct.unpack_from(unpack_fmt, raw_stk, off_s)[0]
                             if cur_snap:
+                                known_mem: dict[int, int] = state_box["known_stack_mem"]
                                 if trace_records and raw_step > int(trace_records[-1]["raw_step"]) + 1:
-                                    prev_snap = state_box["last_stack_snap"]
-                                    delta_snap = {a: v for a, v in cur_snap.items() if prev_snap.get(a) != v}
-                                state_box["last_stack_snap"] = cur_snap
+                                    delta_snap = {a: v for a, v in cur_snap.items() if known_mem.get(a) != v}
+                                known_mem.update(cur_snap)
                         seh_delta = None
                         if not state_box["in_seh_handler"] and state_box.get("pending_seh_resume_delta"):
                             seh_delta = dict(state_box["pending_seh_resume_delta"])
@@ -2482,6 +2566,9 @@ def _merge_replayed_paths_to_cfg(
             site = node_vjcc.get(cur_k)
             if site is not None:
                 cond_expr = str(site["condition_expr"])
+                cond_op = str(site.get("condition_op") or "==")
+                lhs_expr = str(site.get("lhs_expr") or cond_expr)
+                rhs_expr = str(site.get("rhs_expr") or "0")
                 sel_expr = str(site.get("selector_expr") or cond_expr)
                 b0_sig = (int(site["branch_0"]["next_h"]), site["branch_0"].get("next_vip"))
                 b1_sig = (int(site["branch_1"]["next_h"]), site["branch_1"].get("next_vip"))
@@ -2499,11 +2586,16 @@ def _merge_replayed_paths_to_cfg(
                 solver_obj = site.get("solver") or {}
             else:
                 cond_expr = f"cond_0x{cur_k[0]:X}"
+                cond_op = "=="
+                lhs_expr = cond_expr
+                rhs_expr = "0"
                 sel_expr = cond_expr
                 occ_0, occ_1 = outs[0], outs[1]
                 k0, k1 = None, None
                 solver_obj = {}
 
+            inv_op = devirt._INVERT_REL_OP.get(cond_op, "!=")
+            cond_disp = f"({lhs_expr}) {cond_op} {rhs_expr}"
             bid_0 = header_to_bid[occ_0]
             bid_1 = header_to_bid[occ_1]
             ins_dicts.append({
@@ -2511,16 +2603,16 @@ def _merge_replayed_paths_to_cfg(
                 "handler_rva": f"0x{cur_k[0]:X}",
                 "archetype": "VJCC",
                 "confidence": "HIGH",
-                "formula": f"VJCC({cond_expr})",
+                "formula": f"VJCC({cond_disp})",
                 "vip_rva_before": f"0x{cur_k[1]:X}" if cur_k[1] is not None else None,
                 "vip_rva_after": None,
                 "crypt_key_after": None,
                 "bytecode_bytes_consumed": 0,
-                "folded_ir": f"if ({cond_expr})",
+                "folded_ir": f"if {cond_disp}",
             })
             for br_i, (o_t, b_t, k_t) in enumerate(((occ_0, bid_0, k0), (occ_1, bid_1, k1))):
                 kind_s = f"vjcc_branch_{br_i}"
-                cond_s = f"({cond_expr}) == 0" if br_i == 0 else f"({cond_expr}) != 0"
+                cond_s = f"({lhs_expr}) {cond_op if br_i == 0 else inv_op} {rhs_expr}"
                 blk_succs.append({
                     "target_block": b_t,
                     "kind": kind_s,
@@ -2541,12 +2633,15 @@ def _merge_replayed_paths_to_cfg(
                         "target_vip_rva": f"0x{o_extra[1]:X}" if o_extra[1] is not None else None,
                     })
                     virtual_edges.append({"src": bid, "dst": b_ex, "kind": "vjcc_extra", "condition": None})
-            folded_s.append(f"if ({cond_expr}) == 0 goto {bid_0} else goto {bid_1}")
+            folded_s.append(f"if ({lhs_expr}) {cond_op} {rhs_expr} goto {bid_0} else goto {bid_1}")
             branch_conditions.append({
                 "block_id": bid,
                 "handler_rva": f"0x{cur_k[0]:X}",
                 "selector_expr": sel_expr,
                 "condition_expr": cond_expr,
+                "condition_op": cond_op,
+                "lhs_expr": lhs_expr,
+                "rhs_expr": rhs_expr,
                 "branch_0_block": bid_0,
                 "branch_1_block": bid_1,
                 "solver": solver_obj,
@@ -2609,10 +2704,11 @@ def emulate_vm_function(
     context_data: dict[str, Any] | str | Path | None = None,
     explore_branches: bool = True,
     force_predicates: bool = True,
-    max_paths: int = 8,
+    max_paths: int = 16,
     max_insns_per_path: int = 250_000,
     lab_dir: str | Path | None = None,
     ctx: core.AnalysisContext | None = None,
+    max_branch_depth: int = 4,
 ) -> dict[str, Any]:
     """Run controlled ``Unicorn + Z3`` concolic micro-emulation on a virtualized function."""
     if not unicorn_available():
@@ -2650,17 +2746,30 @@ def emulate_vm_function(
         image_path=image_path,
         at_rva=norm_at,
         pushed_key=key_val,
-        max_blocks=24,
+        max_blocks=48,
         max_steps_per_block=128,
         solve_constraints=False,
         ctx=ctx,
         handler_cache=shared_h_cache,
     )
 
-    # Queue of `(path_label, reg_overrides, mem_overrides, force_vjcc_spec)`
+    # Multi-depth BFS worklist of:
+    # `(path_label, reg_overrides, mem_overrides, force_vjcc_steps, depth, expected_target, fallback_force)`
+    PathConstraint = tuple[str, semantics.SymExpr, semantics.SymExpr]
+    ForceChain = tuple[tuple[int, int], ...]
+    TargetSig = tuple[int, int | None]
+    WorkItem = tuple[
+        str,
+        dict[str, int],
+        dict[int, bytes],
+        ForceChain,
+        int,
+        TargetSig | None,
+        tuple[str, dict[str, int], dict[int, bytes], ForceChain, int, TargetSig] | None,
+    ]
     run_Start_rva = cs_rva if cs_rva is not None else enter_rva
-    work: deque[tuple[str, dict[str, int], dict[int, bytes], tuple[int, int] | None]] = deque(
-        [("seed_0", dict(base_reg_ov), dict(base_mem_ov), None)]
+    work: deque[WorkItem] = deque(
+        [("seed_0", dict(base_reg_ov), dict(base_mem_ov), (), 0, None, None)]
     )
 
     path_runs: list[dict[str, Any]] = []
@@ -2672,11 +2781,10 @@ def emulate_vm_function(
     all_crypto: set[str] = set()
     divergence_alerts: list[dict[str, Any]] = []
     visited_handler_edges: set[tuple[int, int]] = set()
-    scheduled_flips: set[tuple[int, int]] = set()
+    global_visited_nodes: set[TargetSig] = set()
+    scheduled_targets: set[TargetSig] = set()
+    scheduled_force_chains: set[ForceChain] = set()
     observed_stack_addrs: list[int] = []
-
-    def _model_to_overrides(example_inputs: dict[str, str]) -> tuple[dict[str, int], dict[int, bytes]]:
-        return _apply_model_to_overrides(example_inputs, base_reg_ov, base_mem_ov, t_arch)
 
     def _replay_run(res_obj: _SingleRunResult, *, solve_br: bool) -> dict[str, Any]:
         if not res_obj.trace_records:
@@ -2708,9 +2816,13 @@ def emulate_vm_function(
             handler_cache=shared_h_cache,
         )
 
-    # Seed concolic Z3 / Predicate-Forced runs from discovered `VJCC` branches when `explore_branches=True`
+    # Multi-depth recursive BFS concolic Z3 + Predicate-Forcing branch explorer
+    eff_max_depth = max(0, int(max_branch_depth))
     while work and len(path_runs) < max_paths:
-        lbl, r_ov, m_ov, f_spec = work.popleft()
+        lbl, r_ov, m_ov, f_steps, cur_depth, expected_tgt, fb_force = work.popleft()
+        if expected_tgt is not None and expected_tgt in global_visited_nodes:
+            continue
+
         res = _run_unicorn_path(
             sample=sample,
             image=image,
@@ -2726,7 +2838,7 @@ def emulate_vm_function(
             minidump_ctx=mdmp_ctx,
             reg_overrides=r_ov,
             mem_overrides=m_ov,
-            force_vjcc_at_step=f_spec,
+            force_vjcc_steps=f_steps,
             max_insns=max_insns_per_path,
             enter_rva=enter_rva,
             handler_cache=shared_h_cache,
@@ -2743,15 +2855,31 @@ def emulate_vm_function(
         for (h_a, _, _), (h_b, _, _) in zip(res.handler_trace, res.handler_trace[1:]):
             visited_handler_edges.add((h_a, h_b))
 
-        exp_mode = "forced_predicate" if f_spec is not None else ("z3_concolic" if lbl != "seed_0" else "concrete_seed")
+        exp_mode = "forced_predicate" if f_steps else ("z3_concolic" if lbl != "seed_0" else "concrete_seed")
+        can_expand = explore_branches and (cur_depth < eff_max_depth)
         # Upfront crypto circuit-breaker: do not waste Z3 time if Unicorn already observed crypto constants!
-        replay_res = _replay_run(res, solve_br=(explore_branches and lbl == "seed_0" and not res.crypto_signals))
+        replay_res = _replay_run(res, solve_br=(can_expand and not res.crypto_signals))
         replayed_runs.append({
             "path_id": lbl,
             "exploration_mode": exp_mode,
             "stop_reason": res.stop_reason,
             **replay_res,
         })
+
+        path_visited: set[TargetSig] = {
+            (int(st["handler_rva"]), st.get("vip_rva")) for st in replay_res.get("steps", [])
+        }
+        global_visited_nodes |= path_visited
+
+        # If a Z3-solved child path failed to reach its intended branch target, fall back to predicate forcing
+        if expected_tgt is not None and expected_tgt not in global_visited_nodes:
+            scheduled_targets.discard(expected_tgt)
+            if fb_force is not None and force_predicates and len(work) + len(path_runs) < max_paths:
+                fb_lbl, fb_r, fb_m, fb_chain, fb_d, fb_tgt = fb_force
+                if fb_chain not in scheduled_force_chains:
+                    scheduled_force_chains.add(fb_chain)
+                    scheduled_targets.add(fb_tgt)
+                    work.append((fb_lbl, fb_r, fb_m, fb_chain, fb_d, fb_tgt, None))
 
         observed_stack_addrs.extend(replay_res.get("observed_stack_addrs") or [])
         for tr_rec in res.trace_records:
@@ -2775,6 +2903,7 @@ def emulate_vm_function(
         path_runs.append({
             "path_id": lbl,
             "exploration_mode": exp_mode,
+            "depth": cur_depth,
             "stop_reason": res.stop_reason,
             "return_value": f"0x{res.return_value:X}" if res.return_value is not None else None,
             "handlers_visited": len(res.handler_trace),
@@ -2792,41 +2921,100 @@ def emulate_vm_function(
             ],
         })
 
-        # On initial concrete run, inspect ALL discovered `VJCC` sites (including post-loop & post-heap branches!)
-        if explore_branches and lbl == "seed_0":
-            seed_visited = {(int(st["handler_rva"]), st.get("vip_rva")) for st in replay_res.get("steps", [])}
+        # Inspect discovered `VJCC` sites along this path and enqueue unvisited sibling branches
+        if can_expand:
+            prefix_constraints: list[PathConstraint] = []
             for site in replay_res.get("vjcc_sites") or []:
                 raw_st = int(site["raw_step"])
                 b0 = site["branch_0"]
                 b1 = site["branch_1"]
+                sig0: TargetSig = (int(b0["next_h"]), b0.get("next_vip"))
+                sig1: TargetSig = (int(b1["next_h"]), b1.get("next_vip"))
+                taken_sig = tuple(site.get("taken_next") or ())
+
+                site_op = str(site.get("condition_op") or "==")
+                inv_site_op = devirt._INVERT_REL_OP.get(site_op, "!=")
+                lhs_ast = site.get("_lhs_ast")
+                rhs_ast = site.get("_rhs_ast")
+
                 untaken_branches = [
-                    (idx_b, br_obj)
-                    for idx_b, br_obj in ((0, b0), (1, b1))
-                    if (int(br_obj["next_h"]), br_obj.get("next_vip")) not in seed_visited
+                    (idx_b, br_obj, tgt_sig)
+                    for idx_b, br_obj, tgt_sig in ((0, b0, sig0), (1, b1, sig1))
+                    if tgt_sig not in global_visited_nodes and tgt_sig not in scheduled_targets
                 ]
-                if not untaken_branches:
-                    continue
 
                 cond_txt = site.get("condition_expr") or ""
                 s_info = site.get("solver") or {}
                 is_crypto_heavy = bool(res.crypto_signals) or bool(s_info.get("crypto_barrier")) or len(cond_txt) > 320
 
-                for idx_b, br_obj in untaken_branches:
+                for idx_b, br_obj, tgt_sig in untaken_branches:
+                    if len(work) + len(path_runs) >= max_paths:
+                        break
+                    nxt_depth = cur_depth + 1
+                    ck_raw = br_obj.get("key")
+                    force_chain_cand: ForceChain | None = None
+                    fb_tuple: tuple[str, dict[str, int], dict[int, bytes], ForceChain, int, TargetSig] | None = None
+                    if ck_raw is not None:
+                        ck_val = int(ck_raw)
+                        # Replace any existing override at `raw_st` or append onto parent's `f_steps` chain
+                        pruned_f = tuple((st_i, k_i) for st_i, k_i in f_steps if st_i < raw_st)
+                        force_chain_cand = (*pruned_f, (raw_st, ck_val))
+                        fb_tuple = (
+                            f"forced_d{nxt_depth}_br_{raw_st}_{idx_b}",
+                            dict(r_ov),
+                            dict(m_ov),
+                            force_chain_cand,
+                            nxt_depth,
+                            tgt_sig,
+                        )
+
                     queued_this = False
-                    if not is_crypto_heavy and semantics.z3_available():
+                    # Pure concolic solve (`f_steps == ()`): solve accumulated dominating path constraints + flipped arm!
+                    if not f_steps and not is_crypto_heavy and semantics.z3_available():
                         br_tag = "zero_branch" if idx_b == 0 else "nonzero_branch"
-                        br_d = s_info.get(br_tag) or {}
-                        ex_in = br_d.get("example_inputs")
-                        if br_d.get("satisfiable") and ex_in and len(work) + len(path_runs) < max_paths:
-                            rn, mn = _model_to_overrides(ex_in)
-                            work.append((f"z3_{br_tag}_{raw_st}", rn, mn, None))
+                        ex_in: dict[str, str] | None = None
+                        if isinstance(lhs_ast, semantics.SymExpr) and isinstance(rhs_ast, semantics.SymExpr) and prefix_constraints:
+                            joint = devirt.solve_relational_condition(
+                                site_op,
+                                lhs_ast,
+                                rhs_ast,
+                                extra_constraints=prefix_constraints[-12:],
+                            )
+                            br_d = joint.get(br_tag) or {}
+                            if br_d.get("satisfiable") and br_d.get("example_inputs"):
+                                ex_in = br_d["example_inputs"]
+                        # Fallback to local site solver (also handles sequential reconverged diamonds!)
+                        if ex_in is None:
+                            br_d_loc = s_info.get(br_tag) or {}
+                            if br_d_loc.get("satisfiable") and br_d_loc.get("example_inputs"):
+                                ex_in = br_d_loc["example_inputs"]
+
+                        if ex_in:
+                            rn, mn = _apply_model_to_overrides(ex_in, r_ov, m_ov, t_arch)
+                            scheduled_targets.add(tgt_sig)
+                            work.append((
+                                f"z3_d{nxt_depth}_{br_tag}_{raw_st}",
+                                rn,
+                                mn,
+                                (),
+                                nxt_depth,
+                                tgt_sig,
+                                fb_tuple if force_predicates else None,
+                            ))
                             queued_this = True
 
-                    if not queued_this and force_predicates and br_obj.get("key") is not None:
-                        ck_val = int(br_obj["key"])
-                        if (raw_st, ck_val) not in scheduled_flips and len(work) + len(path_runs) < max_paths:
-                            scheduled_flips.add((raw_st, ck_val))
-                            work.append((f"forced_br_{raw_st}_{idx_b}", dict(base_reg_ov), dict(base_mem_ov), (raw_st, ck_val)))
+                    if not queued_this and force_predicates and fb_tuple is not None and force_chain_cand is not None:
+                        if force_chain_cand not in scheduled_force_chains:
+                            scheduled_force_chains.add(force_chain_cand)
+                            scheduled_targets.add(tgt_sig)
+                            work.append((*fb_tuple, None))
+
+                # Record the constraint satisfied by the arm THIS path actually took so deeper nested `if`s keep it satisfied
+                if isinstance(lhs_ast, semantics.SymExpr) and isinstance(rhs_ast, semantics.SymExpr):
+                    if taken_sig == sig0:
+                        prefix_constraints.append((site_op, lhs_ast, rhs_ast))
+                    elif taken_sig == sig1:
+                        prefix_constraints.append((inv_site_op, lhs_ast, rhs_ast))
 
     has_forced = any(p["exploration_mode"] == "forced_predicate" for p in path_runs)
     has_dyn_fx = bool(all_ext_calls or all_vmt_calls or all_seh or has_forced)

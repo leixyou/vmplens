@@ -1,7 +1,7 @@
 """Generic VMProtect analysis framework.
 
-Purpose: turn the MRT-specific findings of the last four rounds into rules that
-identify *any* VMProtect-protected PE, not just the sample they came from.
+Purpose: turn empirical findings into general rules that
+identify *any* VMProtect-protected PE, not just a single sample.
 The failure mode this framework exists to prevent is the one this project hit
 three times: an analysis silently reading the wrong bytes because the addressing
 convention was assumed rather than proven.
@@ -58,12 +58,14 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import functools
 import hashlib
 import json
 import math
 import re
 import struct
 import sys
+import threading
 from collections import Counter, deque, defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
@@ -84,8 +86,8 @@ _KNOWN_VM_SECTION = re.compile(r'^\.?(?:vmp\d+|fWP|themida|winlice|enigma\d*|\.?
 # Section names produced by ordinary linkers.  Anything outside this set is a weak
 # protector signal, and it has to be a whitelist rather than a blacklist: VMProtect
 # can randomise the VM section name per module, and when it does the names are often
-# plain alphanumeric (`.VMM`, `.bfX`, `.I2a`, `.4jz`, `.PCl` on this target), which no
-# punctuation-based rule can see.  Measured across 330 MRT binaries: clean modules use
+# plain alphanumeric (`.VMM`, `.bfX`, `.I2a`, `.4jz`, `.PCl`), which no
+# punctuation-based rule can see.  Measured across 330 test binaries: clean modules use
 # 26 distinct names (all listed here), while protected modules used 88 names that
 # appear nowhere else.
 _STANDARD_SECTION = frozenset({
@@ -100,6 +102,10 @@ _STANDARD_SECTION = frozenset({
 # ---------------------------------------------------------------------------
 # Domain
 # ---------------------------------------------------------------------------
+
+
+class PeLoadError(ValueError):
+    """Raised when a PE binary cannot be opened, parsed, or decoded."""
 
 
 class Convention(Enum):
@@ -198,7 +204,7 @@ class Section:
         module, and those random names are sometimes plain alphanumeric -- `.VMM`,
         `.bfX`, `.I2a`, `.4jz`, `.PCl` all occur on this target.  Without the
         whitelist the framework loses the signal for those modules entirely (measured:
-        `mrtdbexp.dll` scored 0.85 with no `anomalous_names`, and an image whose
+        `sample_aux.dll` scored 0.85 with no `anomalous_names`, and an image whose
         `.text` is not zero-raw would fall to 0.30 and be missed).
         A stock MSVC image only has .text/.rdata/.data/.pdata/.rsrc/.reloc/.tls
         plus eight-char DWORD names such as .gfids, none of which trip any rule.
@@ -248,11 +254,11 @@ class SampleIdentity:
 
     def in_vmp(self, rva: int) -> bool:
         s = self.section_of(rva)
-        return bool(s and (s.name_is_anomalous or s.is_zero_raw))
+        return bool(s and s.name_is_anomalous)
 
     @property
     def vmp_sections(self) -> tuple[Section, ...]:
-        return tuple(s for s in self.sections if s.name_is_anomalous or s.is_zero_raw)
+        return tuple(s for s in self.sections if s.name_is_anomalous)
 
 
 @dataclass(frozen=True)
@@ -319,6 +325,16 @@ class Block:
     @property
     def start_rva(self) -> int:
         return self.entry
+
+    @property
+    def rva(self) -> int:
+        return self.entry
+
+    @property
+    def end(self) -> int:
+        if not self.insns:
+            return self.entry
+        return self.insns[-1].va + self.insns[-1].size
 
     @property
     def terminator(self) -> str:
@@ -493,7 +509,8 @@ class RegionSetImage:
         pack_dir = reg_file.parent
         raw_regs = json.loads(reg_file.read_text(encoding="utf-8"))
         entries: list[tuple[int, int, bytes, dict]] = []
-        base_votes: Counter[int] = Counter()
+        exact_votes: Counter[int] = Counter()
+        exe_votes: Counter[int] = Counter()
         target_name = sample.path.name.lower() if sample else ""
         for r in raw_regs:
             base = int(r["base"])
@@ -508,12 +525,14 @@ class RegionSetImage:
             mod_name = Path(r.get("module") or "").name.lower()
             alloc = int(r.get("alloc") or 0)
             if alloc and target_name and mod_name == target_name:
-                base_votes[alloc] += 1
+                exact_votes[alloc] += 1
             elif alloc and mod_name.endswith(".exe"):
-                base_votes[alloc] += 1
+                exe_votes[alloc] += 1
         entries.sort(key=lambda x: x[0])
-        if base_votes:
-            img_base = base_votes.most_common(1)[0][0]
+        if exact_votes:
+            img_base = exact_votes.most_common(1)[0][0]
+        elif exe_votes:
+            img_base = exe_votes.most_common(1)[0][0]
         elif sample is not None:
             img_base = sample.base
         elif entries:
@@ -537,14 +556,31 @@ class RegionSetImage:
     def read_va(self, va: int, n: int) -> bytes | None:
         if n < 0 or not self.starts:
             return None
+        if n == 0:
+            return b""
         idx = bisect.bisect_right(self.starts, va) - 1
         if idx < 0 or va >= self.ends[idx]:
             return None
         off = va - self.starts[idx]
         avail = self.ends[idx] - va
-        if avail < n:
-            return None
-        return self.blobs[idx][off:off + n]
+        if avail >= n:
+            return self.blobs[idx][off:off + n]
+        # Stitch across contiguous adjacent protection regions belonging to the same section
+        chunks = [self.blobs[idx][off:]]
+        cur = self.ends[idx]
+        rem = n - avail
+        idx += 1
+        while rem > 0 and idx < len(self.starts):
+            if self.starts[idx] != cur:
+                return None
+            take = min(rem, self.ends[idx] - self.starts[idx])
+            if take <= 0:
+                return None
+            chunks.append(self.blobs[idx][:take])
+            cur += take
+            rem -= take
+            idx += 1
+        return b"".join(chunks) if rem == 0 else None
 
     def read(self, rva: int, n: int) -> bytes | None:
         if rva < 0 or n < 0:
@@ -557,15 +593,11 @@ class RegionSetImage:
         return self.read_va(rva, n)
 
     def u32(self, va_or_rva: int) -> int | None:
-        d = self.read_va(va_or_rva, 4)
-        if d is None:
-            d = self.read(va_or_rva, 4)
+        d = self.read(va_or_rva, 4)
         return int.from_bytes(d, "little") if d and len(d) == 4 else None
 
     def u64(self, va_or_rva: int) -> int | None:
-        d = self.read_va(va_or_rva, 8)
-        if d is None:
-            d = self.read(va_or_rva, 8)
+        d = self.read(va_or_rva, 8)
         return int.from_bytes(d, "little") if d and len(d) == 8 else None
 
     def owner(self, va: int) -> str:
@@ -595,7 +627,8 @@ def section_bytes(image: ImagePort, sec: Section, chunk: int = 0x100000) -> byte
     every offset after it meaningless.
     """
     out: list[bytes] = []
-    va, end = sec.va, sec.end
+    eff_end = sec.va + min(sec.vsize, sec.rawsize) if isinstance(image, PeFileImage) else sec.end
+    va, end = sec.va, eff_end
     while va < end:
         n = min(chunk, end - va)
         part = image.read(va, n)
@@ -641,13 +674,13 @@ class LiefPe:
         a directory.
         """
         if not Path(path).is_file():
-            raise SystemExit(f"not a file: {path}")
+            raise PeLoadError(f"not a file: {path}")
         try:
             pe = lief.PE.parse(str(path))
         except Exception as exc:  # lief raises on malformed/deliberately broken PEs
-            raise SystemExit(f"lief could not parse {Path(path).name}: {type(exc).__name__}: {exc}")
+            raise PeLoadError(f"lief could not parse {Path(path).name}: {type(exc).__name__}: {exc}") from exc
         if pe is None:
-            raise SystemExit(f"not a parseable PE: {path}")
+            raise PeLoadError(f"not a parseable PE: {path}")
 
         def safe_name(raw) -> str:
             """Section names are raw bytes; keep them printable and bounded.
@@ -673,7 +706,7 @@ class LiefPe:
         elif machine_name.startswith(("I386", "I486", "I586", "I686")):
             arch = Arch.X86
         else:
-            raise SystemExit(
+            raise PeLoadError(
                 f"unsupported machine {machine!r} in {Path(path).name}: "
                 "this framework disassembles x86/x64 only"
             )
@@ -685,12 +718,20 @@ class LiefPe:
                 vsize=s.virtual_size,
                 rawptr=s.pointerto_raw_data,
                 rawsize=s.sizeof_raw_data,
+                characteristics=int(getattr(s, "characteristics", 0) or 0),
             )
             for s in pe.sections
         )
+        h_sha = hashlib.sha256()
+        with Path(path).open("rb") as _fh:
+            while True:
+                _chunk = _fh.read(1024 * 1024)
+                if not _chunk:
+                    break
+                h_sha.update(_chunk)
         return SampleIdentity(
             path=Path(path),
-            sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+            sha256=h_sha.hexdigest(),
             size=Path(path).stat().st_size,
             base=pe.optional_header.imagebase,
             sections=secs,
@@ -722,7 +763,7 @@ def detect(sample: SampleIdentity) -> VmpFingerprint:
     shape for a protected *driver*: measured on `sample_drv.sys` (3.1 MB) --
     `.text` vsize only 0x980, two randomised sections holding 3.1 MB at entropy
     7.07/7.36, and 15 imports total.  Without those signals it scored 0.15 and was
-    missed outright.  Measured false-positive rates across 330 MRT binaries:
+    missed outright.  Measured false-positive rates across 330 test binaries:
     `large non-standard raw body` 0/272 clean files, `tiny .text` 6/272 (all of them
     data-only DLLs, which stay at 0.25 and remain below threshold).
     """
@@ -745,6 +786,21 @@ def detect(sample: SampleIdentity) -> VmpFingerprint:
         signals["large_raw_body"] = ", ".join(
             f"{s.name}@0x{s.va:X}/0x{s.vsize:X}" for s in raw_bodies
         )
+    else:
+        # Classic unpacked VMP 1.7–2.x binaries often keep materialised `.vmp0/.vmp1/.vmp2`
+        # sections under 1 MiB (e.g. 256–512 KiB) with non-zero `.text`.
+        vmp_named_raw = [
+            s for s in sample.sections
+            if re.match(r"^\.?vmp\d+$", s.name, re.IGNORECASE)
+            and not s.is_zero_raw
+            and s.rawsize >= 0x20000
+        ]
+        if vmp_named_raw:
+            score += 0.40
+            signals["vmp_named_raw_body"] = ", ".join(
+                f"{s.name}@0x{s.va:X}/0x{s.vsize:X}" for s in vmp_named_raw
+            )
+            raw_bodies = vmp_named_raw
 
     bodies = [s for s in sample.sections if s.is_zero_raw and s.vsize > _ZERO_RAW_MIN]
     if bodies:
@@ -802,20 +858,25 @@ _PUSHABLE = {
     "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
 }
 
-_MD_CACHE: dict[Arch, capstone.Cs] = {}
+_MD_TLS = threading.local()
 
 
 def _md_for(arch: Arch) -> capstone.Cs:
-    """One decoder per architecture, selected from the sample's PE header.
+    """One thread-local decoder per architecture, selected from the sample's PE header.
 
     There is deliberately no module-level default: a global 32-bit decoder is how
-    sample_drv.sys (AMD64) ended up described with `dec eax` phantoms.
+    sample_drv.sys (AMD64) ended up described with `dec eax` phantoms, and a
+    process-global Capstone instance is unsafe under concurrent MCP/UI threads.
     """
-    md = _MD_CACHE.get(arch)
+    cache: dict[Arch, capstone.Cs] | None = getattr(_MD_TLS, "cache", None)
+    if cache is None:
+        cache = {}
+        _MD_TLS.cache = cache
+    md = cache.get(arch)
     if md is None:
         mode = capstone.CS_MODE_64 if arch is Arch.X64 else capstone.CS_MODE_32
         md = capstone.Cs(capstone.CS_ARCH_X86, mode)
-        _MD_CACHE[arch] = md
+        cache[arch] = md
     return md
 
 
@@ -828,6 +889,7 @@ class VmCallsite:
     callsite_rva: int
     pushed_key: int
     transfer: str  # "call" or "jmp"
+    bridge_rva: int | None = None
 
 
 @dataclass(frozen=True)
@@ -853,6 +915,7 @@ class VmInstanceEntry:
                     "callsite_rva": f"0x{c.callsite_rva:X}",
                     "pushed_key": f"0x{c.pushed_key:08X}",
                     "transfer": c.transfer,
+                    **({"bridge_rva": f"0x{c.bridge_rva:X}"} if c.bridge_rva is not None else {}),
                 }
                 for c in self.callsites[:10]
             ],
@@ -882,11 +945,15 @@ def discover_entries(
         # Read through the port, not `image.blob`: a port that maps RVA to file
         # offset would otherwise be silently bypassed here.
         raw = section_bytes(image, sec)
-        if len(raw) < 7:
+        limit = len(raw) - 6
+        if limit <= 0:
             continue
-        for i in range(0, len(raw) - 6):
-            if raw[i] != 0x90 or raw[i + 1] != 0xE9:
-                continue
+        pos = 0
+        while pos < limit:
+            i = raw.find(b"\x90\xe9", pos)
+            if i < 0 or i >= limit:
+                break
+            pos = i + 2
             rel = struct.unpack_from("<i", raw, i + 2)[0]
             off = sec.va + i
             tgt = (off + 6 + rel) & mask
@@ -899,21 +966,26 @@ def discover_vm_enters(
     image: ImagePort,
     sample: SampleIdentity,
     min_callers: int = 2,
+    profile: Any = None,
 ) -> list[VmInstanceEntry]:
     """Discover genuine ``VM_ENTER`` hubs (``push <imm32_key>; call/jmp <entry_command_>``, O1).
 
     Unlike ``discover_entries`` (which finds 6-byte ``nop; jmp rel32`` inline IAT thunks),
     this locates VMProtect's virtualized function prologues (``intel.cc:28688``), including:
       - Multi-VM 32-bit/64-bit instances (``vm_count > 1``),
-      - ``IntelObfuscation`` ``roUseAsJmp`` pseudo-call prologues (e.g. S2 ``.fWP``), and
+      - ``IntelObfuscation`` ``roUseAsJmp`` pseudo-call prologues (e.g. S2 ``.fWP``),
+      - VMP 3.8.x obfuscated stack-key trampolines (``mov [esp/rsp+N], key; lea esp/rsp, [esp/rsp+N]; call``), and
       - Embedded 64-bit sub-VMs reached through WOW64 ``0x33`` Heaven's Gate bridges.
 
-    Rejects MSVC ``__SEH_prolog4`` (``fs:[0]``/``gs:[0]``) and standard ``push ebp; mov ebp, esp``
-    functions.
+    Rejects MSVC ``__SEH_prolog4`` (``fs:[0]``/``gs:[0]``), ``.text``-internal false hits
+    when VM sections exist, and standard ``push ebp; mov ebp, esp`` functions.
     """
     eff_base = effective_image_base(image, sample)
     size_limit = sample.size_of_image
     mask = 0xFFFFFFFFFFFFFFFF if sample.arch is Arch.X64 else MASK32
+    allow_obf_key = True if profile is None else bool(getattr(profile, "support_obfuscated_key_trampoline", True))
+    allow_call_pop = True if profile is None else bool(getattr(profile, "support_call_pop_lea_jmp", True))
+    filter_internal = False if profile is None else bool(getattr(profile, "filter_internal_vm_hubs", False))
 
     # Map (target_rva, arch) -> list[VmCallsite]
     grouped: dict[tuple[int, Arch], list[VmCallsite]] = defaultdict(list)
@@ -924,14 +996,52 @@ def discover_vm_enters(
             continue
         n = len(raw)
         # 1. Standard `68 <imm32> E8/E9 <rel32>` (`push imm32; call/jmp rel32`)
-        for i in range(0, n - 9):
-            if raw[i] == 0x68 and raw[i + 5] in (0xE8, 0xE9):
+        limit10 = n - 9
+        pos68 = 0
+        while pos68 < limit10:
+            i = raw.find(b"\x68", pos68)
+            if i < 0 or i >= limit10:
+                break
+            pos68 = i + 1
+            if raw[i + 5] in (0xE8, 0xE9):
                 imm_key = struct.unpack_from("<I", raw, i + 1)[0]
                 rel = struct.unpack_from("<i", raw, i + 6)[0]
                 cs_rva = sec.va + i
                 tgt_rva = (cs_rva + 10 + rel) & mask
                 if 0 < tgt_rva < size_limit and _in_any(tgt_rva, sample.sections):
                     kind = "call" if raw[i + 5] == 0xE8 else "jmp"
+                    grouped[(tgt_rva, sample.arch)].append(
+                        VmCallsite(callsite_rva=cs_rva, pushed_key=imm_key, transfer=kind)
+                    )
+
+        # 1b. VMP 3.8.x obfuscated key trampoline inside anomalous VM sections:
+        #     `mov dword/qword ptr [esp/rsp + disp8], imm32; ...; lea esp/rsp, [esp/rsp + disp8]; call/jmp rel32`
+        if allow_obf_key and sec.name_is_anomalous and n >= 24:
+            lea_pat = b"\x48\x8d\x64\x24" if sample.arch is Arch.X64 else b"\x8d\x64\x24"
+            lea_len = len(lea_pat) + 1  # includes disp8
+            pos_l = 0
+            while pos_l < n - lea_len - 5:
+                li = raw.find(lea_pat, pos_l)
+                if li < 0 or li >= n - lea_len - 5:
+                    break
+                pos_l = li + 1
+                disp8 = raw[li + len(lea_pat)]
+                op_after = raw[li + lea_len]
+                if op_after not in (0xE8, 0xE9) or disp8 == 0 or disp8 > 0x40:
+                    continue
+                rel = struct.unpack_from("<i", raw, li + lea_len + 1)[0]
+                call_rva = sec.va + li + lea_len
+                tgt_rva = (call_rva + 5 + rel) & mask
+                if not (0 < tgt_rva < size_limit and sample.in_vmp(tgt_rva)):
+                    continue
+                # Search up to 28 bytes before `lea` for `mov [esp/rsp + disp8], imm32` (`C7 44 24 <disp8> <imm32>`)
+                win_lo = max(0, li - 28)
+                mov_sig = bytes((0xC7, 0x44, 0x24, disp8))
+                mi = raw.rfind(mov_sig, win_lo, li)
+                if mi >= 0 and mi + 8 <= li:
+                    imm_key = struct.unpack_from("<I", raw, mi + 4)[0]
+                    cs_rva = sec.va + (mi - 1 if (sample.arch is Arch.X64 and mi > 0 and raw[mi - 1] == 0x48) else mi)
+                    kind = "call" if op_after == 0xE8 else "jmp"
                     grouped[(tgt_rva, sample.arch)].append(
                         VmCallsite(callsite_rva=cs_rva, pushed_key=imm_key, transfer=kind)
                     )
@@ -945,6 +1055,7 @@ def discover_vm_enters(
                     break
                 pos = idx + 1
                 if idx >= 5 and raw[idx - 5] == 0xEA:
+                    gate_rva = sec.va + idx - 5
                     va64 = struct.unpack_from("<I", raw, idx - 4)[0]
                     if eff_base <= va64 < eff_base + size_limit:
                         rva64 = va64 - eff_base
@@ -960,7 +1071,12 @@ def discover_vm_enters(
                         if 0 < tgt64_rva < size_limit and _in_any(tgt64_rva, sample.sections):
                             kind = "call" if stub64[5] == 0xE8 else "jmp"
                             grouped[(tgt64_rva, Arch.X64)].append(
-                                VmCallsite(callsite_rva=rva64, pushed_key=imm_key, transfer=kind)
+                                VmCallsite(
+                                    callsite_rva=rva64,
+                                    pushed_key=imm_key,
+                                    transfer=kind,
+                                    bridge_rva=gate_rva,
+                                )
                             )
 
     # If a target RVA is confirmed reachable via 64-bit Heaven's Gate (`Arch.X64`),
@@ -970,16 +1086,24 @@ def discover_vm_enters(
         grouped.pop((rva, Arch.X86), None)
 
     results: list[VmInstanceEntry] = []
+    has_vmp_secs = bool(sample.vmp_sections)
     for (tgt_rva, t_arch), callsites in grouped.items():
         in_vmp_sec = sample.in_vmp(tgt_rva)
+        tgt_sec = sample.section_of(tgt_rva)
+        # When genuine VM sections exist, reject accidental `.text`-internal `68 .. E8` false hubs
+        if has_vmp_secs and not in_vmp_sec and tgt_sec is not None and tgt_sec.name.lower() in (".text", "code"):
+            continue
+        # On classic VMP 2.x (`filter_internal_vm_hubs`), require >= min_callers for internal `.vmp*` hubs
+        if filter_internal and len(callsites) < max(min_callers, 2):
+            continue
         if len(callsites) < min_callers and not (in_vmp_sec and len(callsites) >= 1):
             continue
 
-        # Follow up to 4 blocks (including M4 pseudo-calls) to inspect the prologue
+        # Follow up to 6 blocks (including M4 pseudo-calls & VMP 3.8.7 `call -> pop; lea; jmp`)
         cur = tgt_rva
         seen: set[int] = set()
         insns_collected: list[Insn] = []
-        for _ in range(4):
+        for _ in range(6):
             if cur in seen:
                 break
             seen.add(cur)
@@ -998,13 +1122,23 @@ def discover_vm_enters(
             if ro_tgt is not None and 0 < ro_tgt < size_limit:
                 cur = ro_tgt
                 continue
-            # Out-of-line pseudo-call at start of block (e.g. `call 0x5444d9` in S2)
-            if blk.insns[0].mn == "call" and (blk.insns[0].ops or "").strip().startswith("0x"):
-                callee = int(blk.insns[0].ops.strip(), 16)
-                ro2 = _fold_ro_use_as_jmp(image, blk.insns[0], callee, arch=t_arch)
-                if ro2 is not None and 0 < ro2 < size_limit:
-                    cur = ro2
-                    continue
+            # Out-of-line pseudo-call at start OR end of block (VMP 3.8.7 `call <pop-lea-jmp>`!)
+            cand_calls = [blk.insns[0]]
+            if len(blk.insns) > 1 and last.mn == "call":
+                cand_calls.append(last)
+            folded_call = False
+            for c_ins in cand_calls:
+                if c_ins.mn == "call" and (c_ins.ops or "").strip().startswith("0x"):
+                    callee = int(c_ins.ops.strip(), 16)
+                    ro2 = _fold_ro_use_as_jmp(
+                        image, c_ins, callee, arch=t_arch, allow_call_pop_lea_jmp=allow_call_pop
+                    )
+                    if ro2 is not None and 0 < ro2 < size_limit:
+                        cur = ro2
+                        folded_call = True
+                        break
+            if folded_call:
+                continue
             break
 
         if not insns_collected:
@@ -1026,6 +1160,13 @@ def discover_vm_enters(
             for i in insns_collected
             if i.mn == "push" and _is_reg_token(i.ops or "")
         }
+        # Also count VMP 3.8.7 obfuscated register pushes (`push imm; mov [rsp/esp], reg`)
+        for i_idx in range(len(insns_collected) - 1):
+            a_i, b_i = insns_collected[i_idx], insns_collected[i_idx + 1]
+            if a_i.mn == "push" and b_i.mn == "mov" and ("[rsp]," in (b_i.ops or "").lower() or "[esp]," in (b_i.ops or "").lower()):
+                rhs_t = (b_i.ops or "").split(",")[-1].strip()
+                if _is_reg_token(rhs_t):
+                    pushed_regs.add(_root_fam(rhs_t))
         has_pushf = any(i.mn in ("pushf", "pushfd", "pushfq") for i in insns_collected)
 
         # Require multi-register push context or pushf+push characteristic of VMProtect `entry_command_`
@@ -1052,6 +1193,134 @@ def discover_vm_enters(
 
     results.sort(key=lambda r: (-r.caller_count, r.enter_rva))
     return results
+
+
+def resolve_entry_trampoline(
+    image: ImagePort,
+    sample: SampleIdentity,
+    start_rva: int,
+    max_hops: int | None = None,
+    profile: Any = None,
+) -> tuple[int, int, int, str] | None:
+    """Follow ``.text -> jmp/call .vmp* -> push <imm32>; call/jmp <vm_enter>`` trampolines
+    (including VMP 3.8.x ``mov [esp/rsp+N], key; ...; lea esp/rsp, [esp/rsp+N]; call <vm_enter>``).
+
+    Returns ``(tramp_callsite_rva, enter_rva, pushed_key, transfer)`` or ``None``.
+    """
+    eff_hops = max_hops if max_hops is not None else (
+        int(getattr(profile, "follow_trampoline_hops", 8)) if profile is not None else 8
+    )
+    allow_obf_key = True if profile is None else bool(getattr(profile, "support_obfuscated_key_trampoline", True))
+
+    md = _md_for(sample.arch)
+    mask = 0xFFFFFFFFFFFFFFFF if sample.arch is Arch.X64 else MASK32
+    cur = start_rva
+    seen: set[int] = set()
+    _TRAMP_PREFIX_MNS = frozenset({"push", "mov", "movabs", "pushf", "pushfd", "pushfq", "add", "sub", "xor", "shl", "shr", "lea", "nop", "not", "neg", "inc", "dec"})
+    _MOV_STACK_IMM_RE = re.compile(
+        r"^(?:dword|qword)\s+ptr\s+\[[er]sp\s*\+\s*(0x[0-9a-f]+|\d+)\]\s*,\s*(-?0x[0-9a-f]+|-?\d+)$",
+        re.I,
+    )
+    _LEA_SP_RE = re.compile(
+        r"^[er]sp\s*,\s*\[[er]sp\s*\+\s*(0x[0-9a-f]+|\d+)\]$",
+        re.I,
+    )
+    has_anomalous_sec = any(s.name_is_anomalous for s in sample.sections)
+
+    def _is_valid_vm_enter_target(tgt_rva: int) -> bool:
+        if not (0 < tgt_rva < sample.size_of_image) or not _in_any(tgt_rva, sample.sections):
+            return False
+        t_sec = sample.section_of(tgt_rva)
+        if has_anomalous_sec and t_sec is not None and not t_sec.name_is_anomalous:
+            # Reject `.text`-internal targets (e.g. MSVC `__SEH_prolog4`) when VM sections exist
+            return False
+        t_raw = image.read(tgt_rva, 48)
+        if not t_raw:
+            return False
+        for t_ins in list(md.disasm(t_raw, tgt_rva))[:8]:
+            op_l = (t_ins.op_str or "").lower()
+            if "fs:[" in op_l or "gs:[" in op_l:
+                return False
+        return True
+
+    for _ in range(eff_hops):
+        if cur in seen or cur <= 0 or cur >= sample.size_of_image:
+            return None
+        seen.add(cur)
+        raw = image.read(cur, 64)
+        if not raw or len(raw) < 5:
+            return None
+        insns = list(md.disasm(raw, cur))
+        if not insns:
+            return None
+        # 1. Classic VMP 3.x: `push <imm32>; call/jmp <target>` inside first few instructions
+        for idx in range(min(len(insns) - 1, 6)):
+            i0, i1 = insns[idx], insns[idx + 1]
+            if i0.mnemonic.lower() == "push" and i1.mnemonic.lower() in ("call", "jmp"):
+                if i0.bytes and i0.bytes[0] == 0x68 and i1.bytes and i1.bytes[0] in (0xE8, 0xE9):
+                    try:
+                        key_v = int(i0.op_str.strip(), 0) & 0xFFFFFFFF
+                        tgt_v = int(i1.op_str.strip(), 0) & mask
+                    except ValueError:
+                        continue
+                    if _is_valid_vm_enter_target(tgt_v):
+                        return (i0.address, tgt_v, key_v, "call" if i1.bytes[0] == 0xE8 else "jmp")
+
+        # 2. VMP 3.8.x obfuscated stack-key trampoline:
+        #    `mov [esp/rsp + N], <key32>; ...; lea esp/rsp, [esp/rsp + N]; call/jmp <VM_ENTER>`
+        if allow_obf_key:
+            key_by_disp: dict[int, tuple[int, int]] = {}
+            for idx, ins in enumerate(insns[:12]):
+                mn = ins.mnemonic.lower()
+                if mn == "mov":
+                    m_k = _MOV_STACK_IMM_RE.match(ins.op_str.strip())
+                    if m_k:
+                        d_off = int(m_k.group(1), 0)
+                        k_val = int(m_k.group(2), 0) & 0xFFFFFFFF
+                        key_by_disp[d_off] = (ins.address, k_val)
+                elif mn == "lea" and idx + 1 < len(insns):
+                    m_sp = _LEA_SP_RE.match(ins.op_str.strip())
+                    nxt_i = insns[idx + 1]
+                    if m_sp and nxt_i.mnemonic.lower() in ("call", "jmp") and "[" not in nxt_i.op_str:
+                        d_off = int(m_sp.group(1), 0)
+                        if d_off in key_by_disp:
+                            try:
+                                tgt_v = int(nxt_i.op_str.strip(), 0) & mask
+                            except ValueError:
+                                continue
+                            if _is_valid_vm_enter_target(tgt_v):
+                                cs_r, kv = key_by_disp[d_off]
+                                return (cs_r, tgt_v, kv, nxt_i.mnemonic.lower())
+
+        # 3. Follow unconditional `jmp rel32/rel8` at hop head, OR VMP 3.8.x short prefix + `call <vmp_sec>`
+        first = insns[0]
+        if first.mnemonic.lower() == "jmp" and "[" not in first.op_str:
+            try:
+                nxt = int(first.op_str.strip(), 0) & mask
+            except ValueError:
+                return None
+            if 0 < nxt < sample.size_of_image and _in_any(nxt, sample.sections):
+                cur = nxt
+                continue
+        if allow_obf_key:
+            next_call: int | None = None
+            for ins in insns[:8]:
+                mn = ins.mnemonic.lower()
+                if mn == "call" and "[" not in ins.op_str:
+                    try:
+                        cand_c = int(ins.op_str.strip(), 0) & mask
+                    except ValueError:
+                        break
+                    if 0 < cand_c < sample.size_of_image and sample.in_vmp(cand_c):
+                        next_call = cand_c
+                    break
+                if mn not in _TRAMP_PREFIX_MNS:
+                    break
+            if next_call is not None:
+                cur = next_call
+                continue
+        break
+    return None
 
 
 def trace_chains(
@@ -1249,15 +1518,14 @@ def find_dispatch_sites(
                 if i < 0:
                     break
                 start = i + 1
-                rex_w = i > 0 and blob[i - 1] == 0x48
-                # x64: only the REX.W form is a real dispatch (the bare 3-byte
-                # form there is `xchg dword [rsp],eax`, which cannot carry a
-                # 64-bit return address).  x86: every match counts, including a
-                # `dec eax; xchg [esp],reg` sequence, because both bytes are
-                # genuinely executed there.
-                if x64 and not rex_w:
-                    continue
-                out[key].append(sec.va + i - (1 if rex_w else 0))
+                if x64:
+                    # x64: REX.W (0x48) or REX.WR (0x4C, for r8..r15) prefix is mandatory
+                    if i == 0 or blob[i - 1] not in (0x48, 0x4C):
+                        continue
+                    out[key].append(sec.va + i - 1)
+                else:
+                    # x86: never subtract 1 for a preceding 0x48 (`dec eax`) byte!
+                    out[key].append(sec.va + i)
     return out
 
 
@@ -1277,21 +1545,28 @@ def find_vt_advanced_dispatch_sites(
         n = len(blob)
         if n < 3:
             continue
-        for i in range(0, n - 2):
-            b0 = blob[i]
+        # 1. `push reg; ret` (`50..57 C3`, excluding `push esp/rsp` 0x54)
+        pos = 1
+        while pos < n - 1:
+            j = blob.find(b"\xc3", pos)
+            if j < 0 or j >= n - 1:
+                break
+            pos = j + 1
+            b0 = blob[j - 1]
+            if 0x50 <= b0 <= 0x57 and b0 != 0x54:
+                start_idx = j - 2 if (x64 and j >= 2 and blob[j - 2] == 0x41) else (j - 1)
+                sites.add(sec.va + start_idx)
+        # 2. `jmp reg` (`FF E0..E7`, excluding `jmp esp/rsp` FF E4)
+        pos_ff = 0
+        while pos_ff < n - 2:
+            i = blob.find(b"\xff", pos_ff)
+            if i < 0 or i >= n - 2:
+                break
+            pos_ff = i + 1
             b1 = blob[i + 1]
-            # `push reg; ret` (`50..57 C3`, excluding `push esp/rsp` 0x54)
-            if 0x50 <= b0 <= 0x57 and b0 != 0x54 and b1 == 0xC3:
-                if x64 and i > 0 and blob[i - 1] == 0x41:
-                    sites.add(sec.va + i - 1)
-                else:
-                    sites.add(sec.va + i)
-            # `jmp reg` (`FF E0..E7`, excluding `jmp esp/rsp` FF E4)
-            elif b0 == 0xFF and 0xE0 <= b1 <= 0xE7 and b1 != 0xE4:
-                if x64 and i > 0 and blob[i - 1] == 0x41:
-                    sites.add(sec.va + i - 1)
-                else:
-                    sites.add(sec.va + i)
+            if 0xE0 <= b1 <= 0xE7 and b1 != 0xE4:
+                start_idx = i - 1 if (x64 and i > 0 and blob[i - 1] == 0x41) else i
+                sites.add(sec.va + start_idx)
     return sites
 
 
@@ -1318,8 +1593,8 @@ def measure_coverage(
     comb_total = total + vt_total
     comb_reached = reached + vt_reached
 
-    heads = sum(1 for va in blocks_hit if any(
-        a == va for addrs in sites.values() for a in addrs))
+    all_sites = {a for addrs in sites.values() for a in addrs}
+    heads = sum(1 for va in blocks_hit if va in all_sites)
 
     return {
         "encoding": ("x64 rex.w xchg [rsp],reg" if sample.arch is Arch.X64
@@ -1419,11 +1694,17 @@ def map_vjcc(
     bodies = [s for s in sample.sections if s.name in vm_bodies]
     found: set[int] = set()
     for sec in bodies:
-        raw = image.read(sec.va, sec.vsize)
-        if raw is None:
+        raw = section_bytes(image, sec)
+        if not raw:
             continue
-        for i in range(0, max(0, len(raw) - 10)):
-            if raw[i] != 0x0F or raw[i + 1] not in conds or raw[i + 6] not in nxts:
+        limit_vjcc = len(raw) - 10
+        pos = 0
+        while pos < limit_vjcc:
+            i = raw.find(b"\x0f", pos)
+            if i < 0 or i >= limit_vjcc:
+                break
+            pos = i + 1
+            if raw[i + 1] not in conds or raw[i + 6] not in nxts:
                 continue
             rel = struct.unpack_from("<i", raw, i + 2)[0]
             tgt = (sec.va + i + 6 + rel) & MASK32
@@ -1548,11 +1829,13 @@ _DEAD_CANDIDATE = {"not", "bswap", "neg", "inc", "dec", "add", "sub", "xor",
                    "and", "or", "rol", "ror", "shl", "shr", "sar"}
 
 
+@functools.lru_cache(maxsize=256)
 def _fam(name: str) -> str:
     n = name.strip().lower()
     return _REG_FAMILY.get(n, n)
 
 
+@functools.lru_cache(maxsize=256)
 def _root_fam(name: str) -> str | None:
     n = name.strip().lower()
     return _ROOT_FAMILY.get(n)
@@ -1571,14 +1854,44 @@ def _is_reg_token(tok: str) -> bool:
     return t in _ROOT_FAMILY
 
 
+_FULL_WRITE_REGS_DEAD = frozenset({
+    "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp",
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+})
+_DEAD_FLAG_READERS = frozenset({
+    "adc", "sbb", "rcl", "rcr", "pushf", "pushfd", "pushfq", "lahf",
+})
+_DEAD_IMPLICIT_BARRIERS = frozenset({
+    "call", "ret", "retn", "retf", "iret", "iretd", "iretq",
+    "syscall", "sysenter", "int", "int3", "into", "ud2",
+    "cdq", "cqo", "cwd", "cbw", "cwde", "cdqe",
+    "mul", "div", "idiv", "cpuid", "rdtsc", "rdtscp", "xlat", "xlatb",
+    "loop", "loope", "loopne", "loopz", "loopnz",
+    "movsb", "movsw", "movsd", "movsq", "stosb", "stosw", "stosd", "stosq",
+    "lodsb", "lodsw", "lodsd", "lodsq", "scasb", "scasw", "scasd", "scasq",
+    "cmpsb", "cmpsw", "cmpsd", "cmpsq", "xchg", "xadd", "cmpxchg",
+})
+
+
+def _regs_in_operand(op: str) -> set[str]:
+    out: set[str] = set()
+    for tok in re.findall(r"\b([a-z0-9]+)\b", op.lower()):
+        rf = _root_fam(tok)
+        if rf:
+            out.add(rf)
+    return out
+
+
 def _dead_arith(insns: list["Insn"]) -> str | None:
     """Return the operation name when its result is provably discarded.
 
-    Only the narrow, observable case is claimed: an arithmetic instruction whose
-    destination register family is later overwritten by ``mov <family>, <imm>`` with no
-    read of that family in between.  Anything less certain returns None and falls through
-    to the ordinary rules -- relabelling live computation as junk would be worse than
-    leaving it as ALU.
+    Only claims deadness when the destination register family is later blindly
+    overwritten at full width (``mov/movabs/movzx/movsx/movsxd/lea``, ``pop reg``,
+    or self-zeroing ``xor r, r`` / ``sub r, r``) with zero intervening reads of
+    that register family (including read-modify-write destinations and registers
+    referenced inside ``[...]`` memory operands) and no intervening flag consumer.
     """
     for i, ins in enumerate(insns):
         if ins.mn not in _DEAD_CANDIDATE:
@@ -1587,29 +1900,73 @@ def _dead_arith(insns: list["Insn"]) -> str | None:
         if not parts or "[" in parts[0] or not _is_reg_token(parts[0]):
             continue
         fam = _root_fam(parts[0])
+        if fam is None:
+            continue
 
         for later in insns[i + 1:]:
-            lparts = [p.strip() for p in (later.ops or "").split(",")]
+            lmn = later.mn.lower()
+            if lmn.startswith("lock "):
+                lmn = lmn[5:].strip()
+            if lmn.startswith("rep"):
+                return None
+
+            # Flag consumers may observe the arithmetic flags produced by `ins`.
+            if (
+                lmn in _DEAD_FLAG_READERS
+                or lmn.startswith("cmov")
+                or lmn.startswith("set")
+                or (lmn.startswith("j") and lmn != "jmp")
+            ):
+                return None
+
+            if lmn in _DEAD_IMPLICIT_BARRIERS:
+                return None
+
+            lparts = [p.strip() for p in (later.ops or "").split(",") if p.strip()]
             if not lparts:
                 continue
-            ldest = lparts[0] if lparts else ""
+            ldest = lparts[0]
+            ldest_low = ldest.lower()
 
-            # single-operand instructions that consume their operand
-            if (len(lparts) == 1 and later.mn in ("push", "jmp", "call", "loop")
-                    and _is_reg_token(ldest) and _root_fam(ldest) == fam):
-                return None                # value is consumed -> live
-
-            # a read of the family as a source operand means the result is live
-            for src in lparts[1:]:
-                if _is_reg_token(src) and _root_fam(src) == fam:
+            # Blind full-register overwrite: `mov/movabs/movzx/movsx/movsxd/lea dst, src`
+            if lmn in ("mov", "movabs", "movzx", "movsx", "movsxd", "lea") and len(lparts) == 2:
+                reads = _regs_in_operand(lparts[1])
+                if "[" in ldest:
+                    reads |= _regs_in_operand(ldest)
+                if fam in reads:
                     return None
+                if "[" not in ldest and _is_reg_token(ldest_low) and _root_fam(ldest_low) == fam:
+                    if ldest_low in _FULL_WRITE_REGS_DEAD:
+                        return ins.mn
+                    # Partial overwrite (e.g. `mov al, 1`) does NOT kill upper bits
+                    return None
+                continue
 
-            if _is_reg_token(ldest) and _root_fam(ldest) == fam:
-                # Any later write that does not read the family destroys the earlier
-                # result, whatever its form.  Requiring a `mov reg, imm` here was too
-                # narrow: `not ax ; movsx eax, sp ; mov eax, imm` is equally dead, and the
-                # intermediate reassignment made the rule give up on 113 more blocks.
-                return ins.mn
+            # Self-zeroing overwrite: `xor reg, reg` / `sub reg, reg`
+            if lmn in ("xor", "sub") and len(lparts) == 2 and "[" not in ldest and ldest_low == lparts[1].lower():
+                if _is_reg_token(ldest_low) and _root_fam(ldest_low) == fam:
+                    if ldest_low in _FULL_WRITE_REGS_DEAD:
+                        return ins.mn
+                    return None
+                continue
+
+            # `pop reg` blindly overwrites `reg` at full width; `pop [mem]` reads address regs
+            if lmn == "pop" and len(lparts) == 1:
+                if "[" in ldest:
+                    if fam in _regs_in_operand(ldest):
+                        return None
+                    continue
+                if _is_reg_token(ldest_low) and _root_fam(ldest_low) == fam:
+                    if ldest_low in _FULL_WRITE_REGS_DEAD:
+                        return ins.mn
+                    return None
+                continue
+
+            # Every other instruction (add/sub/xor/or/and/cmp/test/shl/shr/inc/dec/push/jmp/...)
+            # reads ALL operands (including destination in read-modify-write & `[reg+disp]`!).
+            for op in lparts:
+                if fam in _regs_in_operand(op):
+                    return None
     return None
 
 
@@ -1633,7 +1990,7 @@ def classify(blk: Block) -> tuple[Trait, str]:
     # an argument (see the 0x40E7C7 = free proof chain).  The stub rewrites it
     # so control continues past the call site instead of returning into it.
     # This is a distinct dispatch mechanism from `xchg [esp],reg; ret`:
-    # measured 1,252 instances in MRT's .vmp0, previously all landing in
+    # measured 1,252 instances in a sample `.vmp0`, previously all landing in
     # `unknown` because only the first-instruction heuristic was consulted.
     if insns[0].mn == "push" and insns[0].ops in _PUSHABLE:
         # capstone renders the store as `dword ptr [esp + 4], reg`, i.e. the
@@ -1811,9 +2168,15 @@ def classify(blk: Block) -> tuple[Trait, str]:
     return Trait.UNKNOWN, "unclassified"
 
 
-_FOLD_LEA = re.compile(r"^(\w+),\s*\[\1\s*([+-])\s*(?:0x)?([0-9a-f]+)\]$", re.I)
-_FOLD_MOVI = re.compile(r"^(\w+),\s*0x([0-9a-f]+)$", re.I)
-_FOLD_ARITHI = re.compile(r"^(\w+),\s*0x([0-9a-f]+)$", re.I)
+_FOLD_LEA = re.compile(r"^(\w+),\s*\[\1\s*([+-])\s*(0x[0-9a-f]+|\d+)\]$", re.I)
+_FOLD_MOVI = re.compile(r"^(\w+),\s*(0x[0-9a-f]+|\d+)$", re.I)
+_FOLD_ARITHI = re.compile(r"^(\w+),\s*(0x[0-9a-f]+|\d+)$", re.I)
+_FULL_FOLD_REGS = frozenset({
+    "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp",
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+})
 _STACK_DELTA_ADD = re.compile(
     r"^(?:dword|qword)\s+ptr\s+\[[er]sp(?:\s*\+\s*(?:0x[0-9a-f]+|\d+))?\],\s*(-?0x[0-9a-f]+|-?\d+)$",
     re.I,
@@ -1823,8 +2186,8 @@ _STACK_DELTA_ADD = re.compile(
 def fold_block_register(blk: Block, wanted: str, arch: Arch = Arch.X86) -> tuple[int | None, str]:
     """Fold register ``wanted`` to a constant inside a single basic block (M1/indirect_resolve).
 
-    Supports ``mov r, imm`` followed by ``lea r, [r±imm]`` and ``add/sub/xor r, imm``.
-    Any unmodelled write to ``wanted`` immediately invalidates the constant.
+    Supports ``mov/movabs r, imm`` followed by ``lea r, [r±imm]`` and ``add/sub/xor r, imm``.
+    Any unmodelled or partial-register write to ``wanted`` immediately invalidates the constant.
     """
     mask = 0xFFFFFFFFFFFFFFFF if arch is Arch.X64 else MASK32
     target_fam = _root_fam(wanted)
@@ -1832,39 +2195,56 @@ def fold_block_register(blk: Block, wanted: str, arch: Arch = Arch.X86) -> tuple
     how = "not written in block"
     for ins in blk.insns:
         m, op = ins.mn, (ins.ops or "").strip()
-        if m == "mov":
+        parts = [p.strip() for p in op.split(",")] if op else []
+        first = parts[0] if parts else ""
+        if m in ("mov", "movabs"):
             hit = _FOLD_MOVI.match(op)
             if hit and _root_fam(hit.group(1)) == target_fam:
-                val = int(hit.group(2), 16) & mask
-                how = f"mov {wanted},imm"
-            elif _is_reg_token(op.split(",")[0].strip()) and _root_fam(op.split(",")[0].strip()) == target_fam:
+                dst_tok = hit.group(1).lower()
+                if dst_tok in _FULL_FOLD_REGS:
+                    w_mask = MASK32 if (arch is Arch.X64 and (dst_tok.startswith("e") or dst_tok.endswith("d"))) else mask
+                    val = int(hit.group(2), 0) & w_mask
+                    how = f"{m} {wanted},imm"
+                else:
+                    val = None
+                    how = f"partial write {m} {op}"
+            elif _is_reg_token(first) and _root_fam(first) == target_fam:
                 val = None
-                how = f"clobbered by mov {op}"
+                how = f"clobbered by {m} {op}"
         elif m == "lea":
             hit = _FOLD_LEA.match(op)
-            if hit and _root_fam(hit.group(1)) == target_fam and val is not None:
-                imm = int(hit.group(3), 16)
+            if hit and _root_fam(hit.group(1)) == target_fam and val is not None and hit.group(1).lower() in _FULL_FOLD_REGS:
+                imm = int(hit.group(3), 0)
                 val = (val + imm) & mask if hit.group(2) == "+" else (val - imm) & mask
                 how += " + lea"
-            elif _is_reg_token(op.split(",")[0].strip()) and _root_fam(op.split(",")[0].strip()) == target_fam:
+            elif _is_reg_token(first) and _root_fam(first) == target_fam:
                 val = None
                 how = f"clobbered by lea {op}"
         elif m in ("add", "sub", "xor"):
             hit = _FOLD_ARITHI.match(op)
-            if hit and _root_fam(hit.group(1)) == target_fam and val is not None:
-                imm = int(hit.group(2), 16) & mask
+            if hit and _root_fam(hit.group(1)) == target_fam and val is not None and hit.group(1).lower() in _FULL_FOLD_REGS:
+                dst_tok = hit.group(1).lower()
+                w_mask = MASK32 if (arch is Arch.X64 and (dst_tok.startswith("e") or dst_tok.endswith("d"))) else mask
+                imm = int(hit.group(2), 0) & w_mask
                 if m == "add":
-                    val = (val + imm) & mask
+                    val = (val + imm) & w_mask
                 elif m == "sub":
-                    val = (val - imm) & mask
+                    val = (val - imm) & w_mask
                 else:
-                    val = (val ^ imm) & mask
+                    val = (val ^ imm) & w_mask
                 how += f" + {m}"
-            elif _is_reg_token(op.split(",")[0].strip()) and _root_fam(op.split(",")[0].strip()) == target_fam:
+            elif _is_reg_token(first) and _root_fam(first) == target_fam:
                 val = None
                 how = f"clobbered by {m} {op}"
-        elif m in ("pop", "and", "or", "imul", "shl", "shr", "rol", "ror", "bswap", "not", "neg", "xchg"):
-            first = op.split(",")[0].strip()
+        elif m == "xchg":
+            if any(_is_reg_token(p) and _root_fam(p) == target_fam for p in parts):
+                val = None
+                how = f"clobbered by xchg {op}"
+        elif m in (
+            "pop", "and", "or", "imul", "mul", "shl", "shr", "sar", "rol", "ror",
+            "bswap", "not", "neg", "inc", "dec", "movzx", "movsx", "movsxd",
+            "adc", "sbb", "cmove", "cmovne", "cmovz", "cmovnz", "setz", "setnz",
+        ):
             if _is_reg_token(first) and _root_fam(first) == target_fam:
                 val = None
                 how = f"clobbered by {m} {op}"
@@ -1876,15 +2256,10 @@ def _fold_ro_use_as_jmp(
     call_ins_or_arch: Insn | Arch = Arch.X86,
     call_target: int | None = None,
     arch: Arch = Arch.X86,
+    allow_call_pop_lea_jmp: bool = True,
 ) -> int | None:
-    """Detect VMP IntelObfuscation's ``roUseAsJmp`` pseudo-call jump (intel.cc:17404-17445).
-
-    Shape:
-        call <callee>           ; pushes return_va = call_ins.va + call_ins.size
-        ...
-        add [esp + off], delta  ; rewrites saved return address on stack (ltDelta)
-        ...
-        ret [imm16]             ; jumps to (return_va + delta) & mask
+    """Detect VMP IntelObfuscation's ``roUseAsJmp`` pseudo-call jump (intel.cc:17404-17445)
+    and VMP 3.8.x ``call callee -> pop reg; lea reg, [reg (+ riz) ± disp]; jmp reg`` flattening.
 
     Accepts either:
       - ``_fold_ro_use_as_jmp(blk, arch=...)`` when ``read_block`` decoded ``call $+5``
@@ -1918,16 +2293,58 @@ def _fold_ro_use_as_jmp(
     if not callee_blk.insns:
         return None
     last = callee_blk.insns[-1]
-    if last.mn not in ("ret", "retn"):
-        return None
-    for ins in callee_blk.insns:
-        if ins.mn in ("add", "sub"):
-            m = _STACK_DELTA_ADD.match((ins.ops or "").strip())
-            if m:
-                delta = int(m.group(1), 0)
-                if ins.mn == "sub":
-                    delta = -delta
-                return (ret_va + delta) & mask
+    if last.mn in ("ret", "retn"):
+        for ins in callee_blk.insns:
+            if ins.mn in ("add", "sub"):
+                m = _STACK_DELTA_ADD.match((ins.ops or "").strip())
+                if m:
+                    delta = int(m.group(1), 0)
+                    if ins.mn == "sub":
+                        delta = -delta
+                    return (ret_va + delta) & mask
+
+    # VMP 3.8.x: `pop <reg>; lea <reg>, [<reg> (+ riz/eiz) ± disp]; jmp <reg>`
+    if (
+        allow_call_pop_lea_jmp
+        and len(callee_blk.insns) <= 8
+        and callee_blk.insns[0].mn == "pop"
+        and last.mn == "jmp"
+        and _is_reg_token(callee_blk.insns[0].ops or "")
+        and _root_fam(callee_blk.insns[0].ops or "") == _root_fam(last.ops or "")
+    ):
+        reg_fam = _root_fam(callee_blk.insns[0].ops or "")
+        delta_acc = 0
+        ok_chain = True
+        for mid in callee_blk.insns[1:-1]:
+            op_s = (mid.ops or "").strip()
+            if mid.mn == "lea":
+                m_l = re.match(
+                    r"^(\w+),\s*\[\s*(\w+)(?:\s*\+\s*(?:riz|eiz))?\s*([+-])\s*(0x[0-9a-f]+|\d+)\s*\]$",
+                    op_s,
+                    re.I,
+                )
+                if m_l and _root_fam(m_l.group(1)) == reg_fam and _root_fam(m_l.group(2)) == reg_fam:
+                    d_v = int(m_l.group(4), 0)
+                    delta_acc += (-d_v if m_l.group(3) == "-" else d_v)
+                else:
+                    ok_chain = False
+                    break
+            elif mid.mn in ("add", "sub"):
+                parts_m = [p.strip() for p in op_s.split(",")]
+                if len(parts_m) == 2 and _root_fam(parts_m[0]) == reg_fam:
+                    try:
+                        d_v = int(parts_m[1], 0)
+                        delta_acc += (-d_v if mid.mn == "sub" else d_v)
+                    except ValueError:
+                        ok_chain = False
+                        break
+            elif mid.mn in ("nop",):
+                continue
+            else:
+                ok_chain = False
+                break
+        if ok_chain and delta_acc != 0:
+            return (ret_va + delta_acc) & mask
     return None
 
 
@@ -2119,10 +2536,12 @@ def section_page_stats(image: ImagePort, sample: SampleIdentity,
       * ``plain_code_pages``  0 < entropy < 6.5 (materialised native code or structured data)
     """
     out: dict[str, dict] = {}
+    max_scan_pages = 32768  # cap at 128 MiB per section against malformed PE vsize=0xFFFFFFFF
     for sec in sample.sections:
         total_pages = max(1, (sec.vsize + page_size - 1) // page_size)
+        scan_pages = min(total_pages, max_scan_pages)
         zero_p = unread_p = high_p = plain_p = 0
-        for p in range(total_pages):
+        for p in range(scan_pages):
             rva = sec.va + p * page_size
             sz = min(page_size, sec.end - rva)
             if sz <= 0:
@@ -2130,6 +2549,10 @@ def section_page_stats(image: ImagePort, sample: SampleIdentity,
             chunk = image.read(rva, sz)
             if chunk is None:
                 unread_p += 1
+                # Short-circuit if malformed huge vsize is completely unreadable from page 0
+                if p >= 256 and zero_p == 0 and high_p == 0 and plain_p == 0 and total_pages > max_scan_pages:
+                    unread_p += scan_pages - p - 1
+                    break
             elif not any(chunk):
                 zero_p += 1
             else:
@@ -2139,10 +2562,11 @@ def section_page_stats(image: ImagePort, sample: SampleIdentity,
                 else:
                     plain_p += 1
         mat = high_p + plain_p
-        out[sec.name] = {
+        sec_key = sec.name if sec.name not in out else f"{sec.name}@0x{sec.va:X}"
+        out[sec_key] = {
             "total_pages": total_pages,
             "materialised_pages": mat,
-            "materialised_ratio": round(mat / total_pages, 4),
+            "materialised_ratio": round(mat / max(1, scan_pages), 4),
             "zero_pages": zero_p,
             "unreadable_pages": unread_p,
             "high_entropy_pages": high_p,
@@ -2187,13 +2611,26 @@ def validate_runtime_dump(image: ImagePort, sample: SampleIdentity) -> list[str]
             f".text is all zero ({len(text):,} B): the loader never materialised code"
         )
 
-    for body in (".vmp0", ".fWP"):
-        sec = slice_section(body)
-        if sec and _entropy(sec) < 1.0:
-            problems.append(
-                f"{body} entropy {_entropy(sec):.3f} -> not materialised "
-                "(still in its raw/zero on-disk shape)"
-            )
+    checked_bodies: set[str] = set()
+    for s in sample.sections:
+        if s.name in (".vmp0", ".fWP") or (s.name_is_anomalous and s.is_zero_raw and s.vsize >= 0x10000):
+            if s.name in checked_bodies:
+                continue
+            checked_bodies.add(s.name)
+            sec_b = section_bytes(image, s)
+            if sec_b and _entropy(sec_b) < 1.0:
+                problems.append(
+                    f"{s.name} entropy {_entropy(sec_b):.3f} -> not materialised "
+                    "(still in its raw/zero on-disk shape)"
+                )
+            elif sec_b and len(sec_b) >= 0x100000:
+                # For large (>= 1 MiB) zero-raw VM bodies (e.g. VMP 3.8.7 7–13 MiB `.kX90`/`.vmp0`),
+                # verify the tail decile is also non-zero so we don't snapshot mid-decompression!
+                tail_chunk = sec_b[int(len(sec_b) * 0.90) : int(len(sec_b) * 0.95)]
+                if tail_chunk and not any(tail_chunk):
+                    problems.append(
+                        f"{s.name} tail (90%-95%) is still zero -> loader decompression incomplete"
+                    )
 
     if problems:
         problems.append(
@@ -2301,6 +2738,21 @@ class AnalysisResult:
         return "\n".join(lines)
 
 
+def find_modules_json(image_path: str | Path | None) -> Path | None:
+    """Locate ``modules.json`` for both directory-based ``RegionSetImage`` dumps and file dumps."""
+    if not image_path:
+        return None
+    p = Path(image_path).expanduser()
+    if p.is_dir():
+        cand = p / "modules.json"
+        if cand.is_file():
+            return cand
+    cand_parent = p.parent / "modules.json"
+    if cand_parent.is_file():
+        return cand_parent
+    return None
+
+
 def open_image(sample: SampleIdentity, path: Path) -> tuple[ImagePort, str]:
     """Open an image and record how it is addressed.
 
@@ -2312,9 +2764,16 @@ def open_image(sample: SampleIdentity, path: Path) -> tuple[ImagePort, str]:
     if p.is_file() and p.resolve() == Path(sample.path).resolve():
         return (PeFileImage.of(sample),
                 "image_relative (the PE file itself: RVA -> file offset via section table)")
+    if p.is_dir():
+        if (p / "regions.json").is_file():
+            return RegionSetImage.from_path(p, sample), "region_relative (regions.json directory)"
+        raise PeLoadError(f"image directory does not contain regions.json: {p}")
     conv, why = infer_convention(p)
-    if conv is Convention.REGION_RELATIVE and (p.is_dir() or p.name == "regions.json"):
-        return RegionSetImage.from_path(p, sample), f"{conv.value} ({why})"
+    if conv is Convention.REGION_RELATIVE:
+        if p.name == "regions.json":
+            return RegionSetImage.from_path(p, sample), f"{conv.value} ({why})"
+        if (p.parent / "regions.json").is_file():
+            return RegionSetImage.from_path(p.parent / "regions.json", sample), f"{conv.value} (promoted to sibling regions.json)"
     return BytesImage(blob=p.read_bytes(), convention=conv), f"{conv.value} ({why})"
 
 
@@ -2332,7 +2791,7 @@ def effective_image_base(image: ImagePort | None, sample: SampleIdentity) -> int
     falling back to ``sample.base`` when on-disk or unrelocated.
 
     Windows updates ``OptionalHeader.ImageBase`` in memory when mapping a ``DYNAMIC_BASE``
-    image (e.g. ``0x00EF0000`` in ``mrt_21104_dump/image.bin`` vs ``0x00400000`` on disk).
+    image (e.g. ``0x00EF0000`` in a runtime dump vs ``0x00400000`` on disk).
     Using ``sample.base`` against an ASLR-relocated dump silently shifts every absolute VA
     table read and Heaven's Gate target by ``runtime_base - disk_base``.
     """
@@ -2383,6 +2842,8 @@ class AnalysisContext:
     effective_base: int
     result: AnalysisResult
     vm_enters: list[VmInstanceEntry] = field(default_factory=list)
+    profile: object | None = None
+    _cache_lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
 
 def build_context(
@@ -2396,12 +2857,19 @@ def build_context(
     img = resolve_image(res.sample, image_path)
     eff = effective_image_base(img, res.sample)
     vm_ents = discover_vm_enters(img, res.sample)
+    prof_obj = None
+    try:
+        from . import profiles as _profiles_mod
+        prof_obj, _ = _profiles_mod.classify_vmp_version(res.sample, image=img)
+    except Exception:
+        prof_obj = None
     return AnalysisContext(
         sample=res.sample,
         image=img,
         effective_base=eff,
         result=res,
         vm_enters=vm_ents,
+        profile=prof_obj,
     )
 
 

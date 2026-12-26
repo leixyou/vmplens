@@ -41,7 +41,7 @@ Then, in WinDbg:
 
 ```
 # hardware execution breakpoint at a dispatch site
-ba e 1 Mrt!0x151570
+ba e 1 target!0x151570
 # or by absolute address once the module base is known
 ba e 1 <base>+0x151570
 ```
@@ -63,8 +63,8 @@ defects were found and fixed along the way, each worth knowing:
    every thread created later. New threads must be armed on `CREATE_THREAD_DEBUG_EVENT`.
 3. `GetThreadContext` on a running thread blocks indefinitely; it must be suspended first.
 
-The harness is left in `tools/scripts/mrt_e7c7/` as `test_hwbp_*.py` rather than promoted
-into the package, because a tool that half-works would overstate the project's reach.
+The experimental harness was kept out of the package rather than promoted
+into it, because a tool that half-works would overstate the project's reach.
 
 ## Consuming the edges once you have them
 

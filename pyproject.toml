@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vmplens"
-version = "1.0.0"
-description = "Static & hybrid program analysis framework for VMProtect-protected x86/x64 binaries: five-stage semantic lifting, import-stub resolution, multi-VM bytecode stream devirtualization, C++ VMT reconstruction, and bidirectional cross-references."
+version = "1.15.0"
+description = "Static, concolic & decompilation framework for VMProtect-protected x86/x64 binaries: zero-invasion Win32 runtime dumper, one-click auto pipeline, core-logic triage, callstack LCA & dump diffing, hardened Unicorn+Z3 micro-emulation, 6-pass SSA deobfuscation, structured Pseudo-C, and Keystone native recompilation (.devirt PE for IDA/Ghidra F5)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -36,9 +36,20 @@ Repository = "https://github.com/leixyou/vmplens"
 dynamic = ["frida>=16"]
 # the MCP server needs the v2 SDK (MCPServer + @mcp.tool).
 mcp = ["mcp>=2.3"]
+# optional SMT bitvector simplification and VJCC branch-condition solving.
+solver = ["z3-solver>=4.12"]
+# hardened Unicorn CPU micro-emulation + concolic path exploration.
+emulate = ["unicorn>=2.0", "z3-solver>=4.12"]
+# native x86/x64 machine-code recompilation for `.devirt` PE output.
+recompile = ["keystone-engine>=0.9"]
+# Optional Windows WinDbg TTD time-travel slicing & hardware/MMIO deep-forensics subpackage.
+ttd = ["mcp>=2.3"]
 
 [project.scripts]
 vmplens = "vmplens.cli:main"
 
 [tool.setuptools]
-packages = ["vmplens"]
+packages = ["vmplens", "vmplens.ui", "vmplens.ttd"]
+
+[tool.setuptools.package-data]
+"vmplens.ui" = ["assets/*"]

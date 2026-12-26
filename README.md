@@ -1,12 +1,49 @@
-﻿# VMPLens
+# VMPLens
 
-**Static & hybrid program-analysis framework for VMProtect-protected x86/x64 binaries.**
+**Static, concolic & decompilation framework for VMProtect-protected x86/x64 binaries (`v1.15.0`).**
 
 VMPLens answers one question and refuses to overstate the answer:
 
-> *How much of this virtual machine can be described statically, and where does the description stop?*
+> *How much of this virtual machine can be described and recovered, and where does certainty stop?*
 
-Every result carries its own coverage and confidence. Handler counts travel with the fraction of dispatch primitives actually reached; uninitialised on-disk import slots are flagged as `PRE_LOADER_*` rather than reported as false addresses; and bytecode stream devirtualization stops with an explicit `stop_reason` at data-dependent conditional branches (`indirect_or_vjcc_branch`) instead of guessing.
+Every result carries its own coverage and fidelity. Handler counts travel with the fraction of dispatch primitives actually reached; uninitialised on-disk import slots are flagged as `PRE_LOADER_*`; generation-specific decoding rules are physically isolated into 5 immutable `VmpVersionProfile` strategies (`vmp_1x_2x_classic`, `vmp_30_33_advanced`, `vmp_35_37_hardened`, `vmp_38_plus_table_rel`, `generic_vmp`) covering VMProtect 1.7–2.x (`vtClassic`), 3.0–3.8.x (`vtAdvanced`, `movabs`, `call-as-push-jmp`, obfuscated stack-key trampolines), and 3.9–3.11+ (`vtTableRel` shared-dispatcher tables & `E8 <rel32> C3` stubs); and decompiled virtualized functions explicitly disclose `fidelity` (`static_complete` | `concolic_complete` | `predicate_forced_hybrid` | `l4_probe_verified` | `partial_paths` | `diverged_halted`) rather than passing off a partial trace as total recovery.
+
+---
+
+## One-Click Quickstart (`vmplens ui`, `vmplens auto` & `vmplens dump`)
+
+```bash
+# Graphical Workbench (v1.5): Non-blocking standalone desktop window (<10ms instant PE load,
+# native Win32 file picker, isolated hard-cancellable Worker subprocess, interactive SVG Virtual CFG & Pseudo-C)
+vmplens ui
+vmplens ui target.exe --image dump.bin
+
+# Option 1 (Recommended CLI): Start target normally, then attach zero-invasively by name or PID
+# -> Dumps image.bin + modules.json -> runs mechanisms, diff, triage & Unicorn+Z3 SSA decompile
+# -> Writes ./vmplens_out_target/SUMMARY.md + decompiled_top.c + target_devirt.exe (IDA/Ghidra F5 ready)
+vmplens auto target.exe --process-name target.exe
+vmplens auto target.exe --pid 4320 --with-minidump
+
+# Option 2: Explicitly launch, poll section entropy until unpacked, dump, decompile & auto-terminate
+vmplens auto target.exe --spawn
+
+# Option 3: Offline with an existing runtime dump, or directly on an unpacked / driver (.sys) PE
+vmplens auto target.exe --image dump.bin
+vmplens auto driver.sys
+
+# Standalone zero-invasion Win32 process memory + modules.json (+ optional context.dmp) dumper
+vmplens dump target.exe --pid 4320 --with-minidump --out dump_out/
+```
+
+---
+
+## Five-Step Core-Logic Recovery Funnel
+
+0. **Capture (`vmplens dump`)** — Zero-debugger, zero-injection Win32 `OpenProcess(PROCESS_VM_READ)` + `VirtualQueryEx` + `ReadProcessMemory` dumper that preserves `PAGE_GUARD` pages untouched, reconstructs anti-dump wiped PE headers while stamping ASLR `ImageBase`, isolates WOW64 `>= 4 GiB` layer modules from 32-bit `modules.json`, and optionally writes `context.dmp` via `dbghelp!MiniDumpWriteDump`.
+1. **Pinpoint (`vmplens triage`, ~3 s)** — Resolves 3-hop `.text -> wrapper -> .vmp0` callers, weights rare APIs by IDF across 6 capability domains (zeroing CRT noise), and fuses `VM_SANDWICH_GATE` return-value checks, conditional C++ VMT callsites, strings, and Win32 IOCTL constants into ranked functions and `(vm_enter_rva, pushed_key)` entrypoints.
+2. **Converge (`vmplens correlate` / `diff` / `snapshot-script`)** — Maps raw WinDbg / x64dbg / Frida callstacks or JSONL traces onto static cross-references to find **Lowest Common Ancestor (LCA)** gates and Pass-vs-Fail divergence; diffs runtime dumps for materialised strings, `.data` flags, and RFC-4122 `GUID`s; and generates one-line Frida/WinDbg context-capture scripts.
+3. **Emulate & Unlock (`vmplens emulate`)** — Runs a hardened `Unicorn + Z3` micro-emulator with synthesized GDT + `TEB`/`PEB`/`_tls_array` + `0x7FFE0000` `KUSER_SHARED_DATA` (or native Windows `.dmp` Minidump mounting), dynamic `ntdll` SSN `syscall` emulation, WOW64 `0x33:` dual-Unicorn bridging, `fs:[0]` SEH / `.pdata` exception dispatch, undefined-flag divergence watchdogs, and Z3 concolic solving + `VJCC` Predicate Forcing across cryptographic barriers.
+4. **Decompile & Recompile (`vmplens decompile`)** — Lifts virtual blocks into typed SSA IR (`VirFunction`), runs 6 compiler optimization passes (`mem2reg`, universal `VNOR`/`VNAND` & MBA folding, `SCCP` evaporating `VCRC32` loops, store forwarding, `ADCE`, and `if/else`/`while` structuring), and emits both **Structured Pseudo-C** and a **standalone `.devirt` PE** (assembled via `Keystone` with callsite trampolines ready for IDA Pro / Ghidra `F5`).
 
 ---
 
@@ -14,16 +51,15 @@ Every result carries its own coverage and confidence. Handler counts travel with
 
 | Module / Stage | What It Produces |
 |---|---|
-| **Fingerprinting & Dump Validation** (`core.py`) | Weighted PE section & entropy detector (zero-raw user-mode packers and on-disk kernel drivers); pre-materialisation dump rejection; `RegionSetImage` multi-region memory dump support |
-| **Multi-VM Hub Discovery** (`core.py`, `semantics.py`) | Locates `push <imm32_key>; call/jmp <VM_ENTER>` prologues across 32-bit, 64-bit, and WOW64 `0x33:` Heaven's Gate embedded 64-bit sub-VMs while rejecting MSVC `__SEH_prolog4` |
-| **Stage 0 — Mechanism Scanner** (`semantics.py`) | Profiles `vtClassic` vs `vtAdvanced` dispatch, VIP direction, rolling cryptors, `check_stack` (`rep movsb`) anchors, `VM_ENTER`/`VM_EXIT` `registr_order`, salted `VCRC32`, `syscall`/Heaven's Gate bridges, and 4 KB page materialisation |
-| **Stage 1 — Cross-Block Liveness** (`semantics.py`) | Backward register + `EFLAGS` dataflow slicing that strips dead arithmetic, partial-register junk writes, self-NOPs, and dead flag mutations (~50–70% instruction reduction) |
-| **Stage 2 — Import & Relocation Stub Solver** (`semantics.py`, `namer.py`) | Resolves all 4 VMProtect stub shapes (`CALL_STUB`, `PREFIX_SPLIT_CALL_STUB`, `TAIL_JMP_STUB`, `DATA_MOV_STUB`), x64 `[rip ± disp32]` slots, M4 `roUseAsJmp` pseudo-calls, ASLR module base inference, KnownDLL resolution, API-Set mapping, and MSVC C++ demangling |
-| **Stage 3 & 4 — Symbolic Handler Lifter & Cryptor Solver** (`semantics.py`) | Bit-slice-preserving symbolic AST (`SymExpr` with De Morgan simplification `~(~a & ~b) -> (a \| b)`), 22 handler archetypes (`VNOR`, `VNAND`, `VADD`, `VLOAD_MEM8/16/32/64`, `VSTORE_MEM`, `VREG_LOAD/STORE`, `VPUSH_IMM`, `VJMP`, `VM_ENTER/EXIT`, …), and 10-operator `ValueCryptor`/`OpcodeCryptor` inversion |
-| **Static Bytecode Stream Devirtualizer** (`devirt.py`) | Executes `entry_command_ -> init_command_` and steps through encrypted `vtAdvanced`/`vtClassic` bytecode streams statically, tracking sub-register rolling keys, `VJMP` register rotation, and `VREG` native-register mappings |
-| **C++ VMT Hybrid Analyzer** (`vmt.py`) | Validates candidate VMTs (rejecting code-prologue false positives), classifies 8 virtual method archetypes, reconstructs `__thiscall` `[ecx/rcx + disp]` object layouts, infers surgical-dump ASLR bases, and finds conditional `jcc -> call [reg + slot]` gates |
-| **Bidirectional Cross-Reference Graph** (`xrefs.py`) | Links native functions and C++ VMT methods to decrypted import stubs and virtualized `VM_ENTER` callsites, with regex `query` filtering |
-| **Hybrid Edge Merging** (`core.py`, `devirt.py`) | Merges external debugger edges and/or statically harvested bytecode-dispatch edges into the CFG, measuring both `xchg [esp/rsp], reg` stub coverage and `vtAdvanced` (`push reg; ret` / `jmp reg`) handler coverage |
+| **Zero-Invasion Win32 Dumper & Auto Pipeline** (`dumper.py`, `pipeline.py`) | Passive `ReadProcessMemory` module dumper (`PAGE_GUARD` safe, anti-dump header repair, WOW64-aware `modules.json`, optional `MiniDumpWriteDump`) + single-command `auto` orchestrator writing `SUMMARY.md` |
+| **Fingerprinting & Dump Validation** (`core.py`) | Weighted PE section & entropy detector; pre-materialisation dump rejection; `RegionSetImage` multi-region memory dump support |
+| **Multi-VM Hub Discovery** (`core.py`, `semantics.py`) | Locates `push <imm32_key>; call/jmp <VM_ENTER>` prologues across 32-bit, 64-bit, and WOW64 `0x33:` Heaven's Gate sub-VMs while rejecting MSVC `__SEH_prolog4` |
+| **5-Stage Semantic Engine & Z3** (`semantics.py`, `namer.py`) | Architecture-aware liveness slicing (preserving x64 `mov r32, r32` zero-ext), 4-variant import stub solver, 22 handler archetypes, merged-handler micro-op splitter (`split_merged_handler`), `SymExpr` AST, and optional Z3 bitvector solver |
+| **Static Virtual CFG Devirtualizer** (`devirt.py`) | Rolling-key `vtAdvanced`/`vtClassic` stepper across `rep movs` stack relocations and `VJMP` rotations, `[VSP]` expression folding (`folded_ir`), and bounded 2-target `VJCC` Virtual CFG builder |
+| **Hardened Concolic Micro-Emulator** (`emulate.py`) | `Unicorn + Z3` sandbox with GDT/TEB/PEB/TLS/`KUSER_SHARED_DATA`, `.ecxr` exception-aware Windows `.dmp` Minidump forensics (with WOW64 `TEB64` TLS guest context fallback), VMT trap fallback, dynamic `ntdll` SSN `syscall`s, WOW64 `0x33:` bridge, SEH/`.pdata` dispatch, divergence watchdog, and crypto circuit-breaker + `Predicate Forcing` |
+| **6-Pass SSA Virtual IR Optimizer** (`optimizer.py`) | `VirFunction` SSA lifter + `mem2reg` (`PHI` insertion), universal `VNOR`/`VNAND` & linear MBA recovery, `SCCP` (`VCRC32` loop evaporation), store-to-load forwarding, `ADCE` (80%–95% IR reduction), and `if/else`/`while` structuring |
+| **Dual-Backend Decompiler** (`codegen.py`) | Structured Pseudo-C emitter (`__thiscall`/`__fastcall` prototype inference, single-use expression inlining) + `Keystone` native x86/x64 recompiler writing standalone `.devirt` PE copies for IDA / Ghidra `F5` |
+| **C++ VMT, MFC Message Maps, Callsite Matrix & Correlate** (`vmt.py`, `query_ops.py`, `xrefs.py`, `triage.py`, `correlate.py`) | 256-slot C++ VMT recovery + Base-vs-Derived slot diffing, MFC `AFX_MSGMAP` (`WM_COMMAND`/`BN_CLICKED`) routing table extraction, cross-section `.text` + `.vmp*` callsite argument/command-matrix sweeper, 3-hop caller attribution, IDF 6-domain triage, callstack LCA, and runtime dump diffing |
 
 ---
 
@@ -33,73 +69,101 @@ Every result carries its own coverage and confidence. Handler counts travel with
 pip install -e .
 
 # Optional extras
-pip install -e ".[mcp]"       # MCP server (requires mcp>=2.3)
-pip install -e ".[dynamic]"   # Frida helpers for capturing runtime dumps
+pip install -e ".[mcp]"        # Standalone MCP servers (requires mcp>=2.3)
+pip install -e ".[solver]"     # Z3 bitvector simplification & VJCC solving (z3-solver>=4.12)
+pip install -e ".[emulate]"    # Hardened Unicorn + Z3 concolic VM micro-emulator
+pip install -e ".[recompile]"  # Keystone x86/x64 native recompiler for .devirt PE output
+pip install -e ".[dynamic]"    # Frida helpers for capturing runtime dumps
 ```
 
-Requires Python 3.10+, `lief>=0.14`, and `capstone>=5.0`.
+Requires Python 3.10+, `lief>=0.14`, and `capstone>=5.0`. The Web Workbench and built-in AI Copilot run directly on the Python standard library with zero external AI SDK dependencies.
 
 ---
 
-## CLI Usage (`14` Subcommands)
+## Web Workbench & Built-In Multi-Protocol Copilot (`v1.14`)
 
-For user-mode binaries whose protected sections have `SizeOfRawData == 0` on disk, pass a post-materialisation runtime image via `--image`. For protected kernel drivers whose VM sections are materialised on disk, `--image` may be omitted on every command.
+`vmplens ui` launches a non-blocking loopback desktop workbench backed by an isolated hard-cancellable Worker subprocess (`AnalysisContext` LRU cache) and a SQLite project workspace (`~/.vmplens/workspace/`).
 
-```bash
-# 1. Fingerprint & structural survey
-vmplens detect      target.exe
-vmplens entries     target.exe --image dump.bin --limit 30
-vmplens census      target.exe --image dump.bin
-vmplens cfg         target.exe --image dump.bin --out out/cfg
-vmplens ir          target.exe --image dump.bin --out out/ir
-vmplens traces      target.exe --image dump.bin --out out/traces
-vmplens vjcc        target.exe --image dump.bin
+The built-in Copilot (`vmplens/ui/llm_transport.py` + `vmplens/ui/copilot_tools.py`) connects directly over zero-dependency Python stdlib HTTP/SSE to three native protocols:
 
-# 2. Five-stage semantic engine & mechanism profiling
-vmplens mechanisms  target.exe --image dump.bin --out out/mechanisms.json
-vmplens resolve     target.exe --image dump.bin --limit 100 --out out/resolve.json
-vmplens lift        target.exe --image dump.bin --at 0x33558A
-vmplens semantics   target.exe --image dump.bin --out out/sem
+| Protocol | Supported Endpoints | Multi-Round Reasoning Fidelity |
+|---|---|---|
+| `openai_compat` | DeepSeek `/v1`, OpenAI, OpenRouter, Ollama, vLLM, custom relays | Preserves intra-turn `reasoning_content` across tool loops; strips historical reasoning across turns |
+| `anthropic` | Anthropic Claude (`api.anthropic.com`) & DeepSeek `/anthropic` | Preserves `thinking` + cryptographic `signature` (and `redacted_thinking`) blocks |
+| `gemini_native` | Google Gemini (`generativelanguage.googleapis.com`) | Preserves `thought` parts and `thoughtSignature` across `functionResponse` rounds |
 
-# 3. Static bytecode devirtualization, C++ VMTs, xrefs & hybrid edge merging
-vmplens devirt      target.exe --image dump.bin --at 0x146601 --steps 80 --out out/devirt.json
-vmplens vmt         target.exe --image dump.bin --slot 0x50 --out out/vmt.json
-vmplens xrefs       target.exe --image dump.bin --query "CreateFile|operator new" --out out/xrefs.json
-vmplens merge-edges target.exe --image dump.bin --from-devirt --max-callsites 500 --out-edges out/edges.txt
-```
-
-(`python -m vmplens ...` works identically without installing.)
+**Two-tier hard permission isolation**:
+- **`read_only` (Default)**: Exposes strictly read-only binary inspection, warm-cached disassembly/decompilation, `WorkspaceStore` snapshot search, sandboxed project text reads (blocking `~/.vmplens` and binary files), and read-only TTD slicing.
+- **`exec` (Opt-in per project)**: Unlocks `vmp_probe_env`, `vmp_build_native` (with `inline_sources` staged inside `.vmplens_probes/`), `vmp_run_dynamic_probe` (Win32 Job Object timeout cleanup + dialog capture), and `ttd_record`.
 
 ---
 
-## MCP Server (`17` Tools)
-
-All capabilities are exposed via MCP SDK v2 (`MCPServer` + `@mcp.tool`) for AI agent workflows:
+## CLI Usage (`26` Subcommands)
 
 ```bash
-python -m vmplens.mcp_server            # stdio transport
-python -m vmplens.mcp_server --selftest # run self-checks against optional env-configured samples
+# 0. One-click pipeline, zero-invasion runtime dump, minidump forensics, diagnostics, triage & full decompilation
+vmplens auto            target.exe --process-name target.exe --out out/
+vmplens dump            target.exe --pid 4320 --with-minidump --out out/dump/
+vmplens minidump        crash.dmp --pe target.exe --image dump.bin --out out/minidump.json
+vmplens sweep-callsites target.exe --image dump.bin --targets 0x1213D0,0x6280 --vmt-slots 0x40 --out out/sweep.json
+vmplens diagnostics     target.exe --image dump.bin --with-decompile --out out/diagnostics.json
+vmplens ui              target.exe --image dump.bin
+vmplens triage          target.exe --image dump.bin --top 20 --out out/triage.json
+vmplens correlate       target.exe --image dump.bin --trace stack.log --compare-trace fail.log
+vmplens diff            target.exe --image dump.bin --out out/diff.json
+vmplens snapshot-script target.exe --image dump.bin --top-triage 3 --backend frida --out out/cap.js
+vmplens emulate         target.exe --image dump.bin --at 0x146601 --minidump ctx.dmp --out out/emu.json
+vmplens decompile       target.exe --image dump.bin --top-triage 3 --out-c out/top3.c --out-pe out/target_devirt.exe
+
+# 1. Fingerprint, CFG & handler survey
+vmplens detect          target.exe --out out/detect.json
+vmplens entries         target.exe --image dump.bin --limit 30
+vmplens census          target.exe --image dump.bin
+vmplens cfg             target.exe --image dump.bin --out out/cfg
+vmplens ir              target.exe --image dump.bin --out out/ir
+vmplens traces          target.exe --image dump.bin --out out/traces
+vmplens vjcc            target.exe --image dump.bin
+vmplens merge-edges     target.exe --image dump.bin --from-devirt --out-edges out/edges.txt
+
+# 2. Semantic engine, VMTs, MFC message maps, xrefs, disasm & static Virtual CFG
+vmplens disasm          target.exe --image dump.bin --at 0x1420 --out out/disasm.json
+vmplens mechanisms      target.exe --image dump.bin --out out/mechanisms.json
+vmplens resolve         target.exe --image dump.bin --limit 100 --out out/resolve.json
+vmplens lift            target.exe --image dump.bin --at 0x33558A
+vmplens semantics       target.exe --image dump.bin --out out/sem
+vmplens devirt          target.exe --image dump.bin --at 0x146601 --cfg --solve --out out/devirt_cfg.json
+vmplens vmt             target.exe --image dump.bin --table 0x45000 --compare-table 0x45400 --slot 0x50 --out out/vmt.json
+vmplens xrefs           target.exe --image dump.bin --query "DeviceIoControl|CreateFile" --out out/xrefs.json
 ```
 
-Optional environment variables for `--selftest` and `tests/test_acceptance.py` (missing samples are honestly reported as `SKIPPED`, never counted as passes):
+---
+
+## Standalone MCP Servers (`37 + 5` Tools for External Agents)
+
+Connect external coding agents (Claude Code, Cursor, Codex, DeepSeek Harness CLI, Antigravity, etc.) directly via stdio:
 
 ```bash
-export VMPLENS_SAMPLE_PE=/path/to/protected.exe
-export VMPLENS_SAMPLE_IMAGE=/path/to/runtime_dump.bin
-export VMPLENS_SAMPLE_DRIVER=/path/to/protected_driver.sys
+python -m vmplens.mcp_server                        # Core 37-tool VMProtect analysis & probe server
+python -m vmplens.ttd.mcp_server                    # Optional 5-tool WinDbg TTD & MMIO forensics server
+python -m vmplens.mcp_server --selftest --synthetic # Self-check all core tools
 ```
 
-Exposed tools:
-- **Core & CFG**: `vmp_detect`, `vmp_validate_dump`, `vmp_scan_entries`, `vmp_handler_census`, `vmp_handler_families`, `vmp_analyze`, `vmp_traces`, `vmp_cfg`, `vmp_merge_edges`
-- **Semantics & Devirtualization**: `vmp_semantics`, `vmp_resolve_stubs`, `vmp_lift_handler`, `vmp_decode_addr_chain`, `vmp_mechanisms`, `vmp_trace_bytecode`, `vmp_vmt_analyze`, `vmp_xrefs`
+Exposed tool groups:
+- **One-Click Pipeline & Runtime Dump**: `vmp_auto`, `vmp_dump`
+- **Triage, Correlation, Minidump & Decompilation**: `vmp_triage`, `vmp_correlate_trace`, `vmp_diff_image`, `vmp_sweep_callsites`, `vmp_inspect_minidump`, `vmp_snapshot_script`, `vmp_emulate`, `vmp_decompile`
+- **Core, Inspection & Snapshots**: `vmp_detect`, `vmp_validate_dump`, `vmp_scan_entries`, `vmp_handler_census`, `vmp_handler_families`, `vmp_analyze`, `vmp_traces`, `vmp_cfg`, `vmp_merge_edges`, `vmp_disasm_function`, `vmp_inspect_functions_batch`, `vmp_read_memory`, `vmp_callgraph_neighbors`, `vmp_search_bytes_or_const`, `vmp_query_snapshot`, `vmp_inspect_driver`
+- **Semantics, Static Devirt & Host Probes**: `vmp_semantics`, `vmp_resolve_stubs`, `vmp_lift_handler`, `vmp_decode_addr_chain`, `vmp_mechanisms`, `vmp_trace_bytecode`, `vmp_vmt_analyze`, `vmp_xrefs`, `vmp_probe_env`, `vmp_build_native`, `vmp_run_dynamic_probe`
+- **WinDbg TTD Addon (`vmplens.ttd.mcp_server`)**: `ttd_bootstrap_env`, `ttd_audit_hardware`, `ttd_record`, `ttd_query_and_context`, `ttd_backward_slice`
 
 ---
 
 ## Tests
 
 ```bash
-python tests/test_smoke.py       # 46 deterministic unit tests (no external samples needed)
-python tests/test_acceptance.py  # 14 end-to-end CLI subprocess checks (uses VMPLENS_SAMPLE_*)
+python -m pytest tests/test_v115_forensics.py tests/test_llm_config.py tests/test_llm_copilot.py -v
+python -m pytest tests/test_exec_tools.py tests/test_ttd_addon.py tests/test_ui_workbench.py -v
+python -m pytest tests/test_smoke.py tests/test_version_matrix.py -v
+python tests/test_acceptance.py --synthetic
 ```
 
 ---
@@ -108,24 +172,39 @@ python tests/test_acceptance.py  # 14 end-to-end CLI subprocess checks (uses VMP
 
 ```text
 vmplens/
-├── __init__.py     Public API exports
+├── __init__.py     Public API exports (v1.15.0)
+├── dumper.py       Zero-invasion Win32 process memory, modules.json & Minidump dumper
+├── pipeline.py     One-click end-to-end automated pipeline & SUMMARY.md report builder
 ├── core.py         Fingerprinting, entries, multi-VM discovery, chains, CFG, clustering, coverage
-├── semantics.py    5-stage semantic engine: mechanisms, liveness, stub solver, SymExpr AST, lifter
-├── devirt.py       Static rolling-key bytecode stream devirtualizer & dispatch-edge harvester
+├── semantics.py    5-stage semantic engine: mechanisms, liveness, stub solver, SymExpr AST, lifter, Z3
+├── devirt.py       Static rolling-key bytecode devirtualizer, [VSP] folding, Virtual CFG & edge harvester
+├── emulate.py      Hardened Unicorn+Z3 concolic micro-emulator, .ecxr Minidump forensics & 5-pitfall defenses
+├── optimizer.py    Typed SSA Virtual IR (VirFunction) & 6-pass MBA/VNAND/SCCP/ADCE deobfuscation pipeline
+├── codegen.py      Structured Pseudo-C emitter & Keystone native x86/x64 recompiler (.devirt PE builder)
+├── triage.py       IDF capability-domain scorer, VM-Sandwich gate detector & external hook recommender
+├── correlate.py    Callstack LCA correlator, Pass/Fail trace differ & runtime dump string/GUID differ
 ├── namer.py        x86/x64 SymbolAuthority, ASLR base inference, KnownDLLs & MSVC C++ demangling
-├── vmt.py          C++ VMT validator, 8-archetype classifier, __thiscall layout & callsite scanner
-├── xrefs.py        Whole-binary bidirectional API + VM_ENTER + VMT cross-reference graph
-├── ir.py           Linear IR shape listing and VIP step statistics
-├── traces.py       Per-entry handler shape sequences and n-gram statistics
-├── cli.py          Command-line interface (14 subcommands)
-└── mcp_server.py   MCP v2 server (17 tools + --selftest)
+├── vmt.py          256-slot C++ VMT validator, Base-vs-Derived diffing, MFC AFX_MSGMAP & callsite scanner
+├── xrefs.py        Multi-hop bidirectional API + native IAT + VM_ENTER + VMT + string/IOCTL xrefs
+├── query_ops.py    Shared memory, cross-section callgraph, callsite matrix, minidump & snapshot query ops
+├── exec_tools.py   Host probing, isolated .vmplens_probes/ native builder & Job-Object dynamic prober
+├── ttd/            Standalone WinDbg TTD time-travel slicing & kernel MMIO forensics subpackage
+├── ui/             Non-blocking Web Workbench, SQLite WorkspaceStore & zero-dep 3-protocol Copilot
+├── cli.py          Command-line interface (26 subcommands)
+└── mcp_server.py   Standalone MCP v2 server (37 tools + LRU context cache + --selftest)
 docs/
 ├── report.md          Empirical measurements, rejected hypotheses, and architectural notes
 ├── design-notes.md    Classifier precedence rules and per-rule evidence trail
 └── runtime-tracing.md Debug-register scrubbing analysis and dynamic edge collection notes
 tests/
-├── test_smoke.py      46 self-contained unit tests across all modules
-└── test_acceptance.py End-to-end CLI pipeline verification
+├── test_smoke.py          Deterministic unit tests across all static/concolic/SSA modules
+├── test_acceptance.py     End-to-end CLI pipeline verification
+├── test_v115_forensics.py Minidump .ecxr/WOW64 TLS, callsite matrix, 256-slot VMT diff & MFC AFX_MSGMAP tests
+├── test_llm_config.py     Multi-protocol LLM config & v1-v5 migration tests
+├── test_llm_copilot.py    Real SSE 3-protocol transport, reasoning-signature replay & sandbox tests
+├── test_exec_tools.py     Native inline build & bounded dynamic probe tests
+├── test_ttd_addon.py      WinDbg TTD forensics & Copilot permission-tier tests
+└── test_ui_workbench.py   End-to-end Web Workbench, warm cache & workspace persistence tests
 ```
 
 ---

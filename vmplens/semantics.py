@@ -256,13 +256,22 @@ def _root_regs_in(expr: str) -> set[str]:
     return out
 
 
-def _is_self_nop(ins: core.Insn) -> bool:
+_X64_ZEROEXT_32_REGS = frozenset({
+    "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp",
+    "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+})
+
+
+def _is_self_nop(ins: core.Insn, arch: core.Arch = core.Arch.X86) -> bool:
     mn = ins.mnemonic.lower()
     if mn in ("nop", "fnop"):
         return True
     ops = [p.strip().lower() for p in ins.op_str.split(",") if p.strip()]
     if mn in ("mov", "xchg") and len(ops) == 2 and ops[0] == ops[1] and "[" not in ops[0]:
-        # Note: on x64 `mov eax, eax` zero-extends 32->64, but in VMP obfuscation `xchg r, r` / `mov r, r` is junk
+        # On x64, `mov eax, eax` zero-extends bits [31:0] into [63:0] (clears upper 32 bits of rax),
+        # so it is a live zero-extension rather than a no-op!
+        if mn == "mov" and arch is core.Arch.X64 and ops[0] in _X64_ZEROEXT_32_REGS:
+            return False
         return True
     if mn == "lea" and len(ops) == 2:
         dst = ops[0]
@@ -272,6 +281,30 @@ def _is_self_nop(ins: core.Insn) -> bool:
             if disp == 0:
                 return True
     return False
+
+
+_SYS_REG_TOKENS = frozenset({
+    "dr0", "dr1", "dr2", "dr3", "dr4", "dr5", "dr6", "dr7",
+    "cr0", "cr2", "cr3", "cr4", "cr8",
+    "cs", "ds", "es", "fs", "gs", "ss",
+})
+_SIMD_REG_RE = re.compile(r"\b(?:xmm|ymm|zmm|mm|st)\d*\b")
+_ALWAYS_PRESERVE_MNEMONICS = frozenset({
+    "cld", "std", "clc", "stc", "cmc", "cli", "sti", "sahf",
+    "rdtsc", "rdtscp", "cpuid", "rdmsr", "wrmsr", "rdpmc", "xgetbv", "xsetbv",
+    "lfence", "mfence", "sfence", "pause", "invlpg", "wbinvd", "rsm",
+    "wait", "fwait", "stmxcsr", "ldmxcsr", "fxsave", "fxrstor", "xsave", "xrstor",
+    "emms", "femms", "vzeroupper", "vzeroall", "clflush", "prefetchnta",
+    "prefetcht0", "prefetcht1", "prefetcht2", "prefetchw",
+    "sidt", "sgdt", "sldt", "str", "smsw", "lidt", "lgdt", "lldt", "ltr", "lmsw",
+})
+_STRING_OP_BASES = frozenset({
+    "movsb", "movsw", "movsd", "movsq",
+    "stosb", "stosw", "stosd", "stosq",
+    "scasb", "scasw", "scasd", "scasq",
+    "cmpsb", "cmpsw", "cmpsd", "cmpsq",
+    "lodsb", "lodsw", "lodsd", "lodsq",
+})
 
 
 def _classify_insn_df(ins: core.Insn) -> tuple[
@@ -284,38 +317,106 @@ def _classify_insn_df(ins: core.Insn) -> tuple[
     bool,      # writes_flags
     bool,      # pure_flag_op (writes only flags, no registers/memory)
 ]:
-    mn = ins.mnemonic.lower()
-    if mn.startswith("lock "):
-        mn = mn[5:].strip()
+    mn_raw = ins.mnemonic.lower().strip()
+    is_lock = mn_raw.startswith("lock ")
+    mn = mn_raw[5:].strip() if is_lock else mn_raw
     ops = [p.strip() for p in ins.op_str.split(",") if p.strip()]
+    op_low_all = ins.op_str.lower()
 
     reads: set[str] = set()
     writes: set[str] = set()
     kills: set[str] = set()
-    mem_side_effect = ins.mnemonic.lower().startswith("lock")
+    mem_side_effect = is_lock
     is_control = False
     reads_flags = (
         mn in _FLAG_CONSUMERS
+        or mn == "lahf"
         or (mn.startswith("j") and mn != "jmp")
         or mn.startswith("cmov")
         or mn.startswith("set")
     )
-    writes_flags = mn in _FLAG_SETTERS
-    pure_flag_op = mn in ("cmp", "test", "bt", "clc", "stc", "cmc")
+    writes_flags = mn in _FLAG_SETTERS or mn in ("sahf", "clc", "stc", "cmc", "cld", "std")
+    pure_flag_op = mn in ("cmp", "test", "bt")
 
-    if mn in ("jmp", "ljmp", "call", "ret", "retn", "retf", "iret", "iretd", "iretq", "syscall", "sysenter", "int", "int3") or mn.startswith("j"):
+    if mn in ("jmp", "ljmp", "call", "ret", "retn", "retf", "iret", "iretd", "iretq", "syscall", "sysenter", "int", "int3", "into", "ud2") or mn.startswith("j") or mn.startswith("loop"):
         is_control = True
         for op in ops:
             reads |= _root_regs_in(op)
+        if mn.startswith("loop"):
+            reads.add("ecx")
+            writes.add("ecx")
         if mn in ("ret", "retn", "retf", "iret", "iretd", "iretq", "call"):
             reads.add("esp")
             writes.add("esp")
             mem_side_effect = True
         return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
 
+    # Flag/direction/system/barrier instructions that must never be eliminated as dead writes
+    if mn in _ALWAYS_PRESERVE_MNEMONICS:
+        for op in ops:
+            reads |= _root_regs_in(op)
+        if mn == "sahf":
+            reads.add("eax")
+        elif mn == "cpuid":
+            reads |= {"eax", "ecx"}
+            writes |= {"eax", "ebx", "ecx", "edx"}
+            kills |= {"eax", "ebx", "ecx", "edx"}
+        elif mn in ("rdtsc", "rdtscp"):
+            writes |= {"eax", "edx"}
+            kills |= {"eax", "edx"}
+            if mn == "rdtscp":
+                writes.add("ecx")
+                kills.add("ecx")
+        elif mn == "rdmsr":
+            reads.add("ecx")
+            writes |= {"eax", "edx"}
+            kills |= {"eax", "edx"}
+        elif mn == "wrmsr":
+            reads |= {"eax", "ecx", "edx"}
+        elif mn == "xgetbv":
+            reads.add("ecx")
+            writes |= {"eax", "edx"}
+        mem_side_effect = True
+        return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
+
+    # x87 FPU (`f*` except `fnop`) and SSE/AVX/MMX vector instructions: preserve side effects & base regs
+    if (mn.startswith("f") and mn != "fnop") or _SIMD_REG_RE.search(op_low_all):
+        for op in ops:
+            reads |= _root_regs_in(op)
+            if "[" not in op:
+                rf = core._root_fam(op.lower())
+                if rf:
+                    writes.add(rf)
+        mem_side_effect = True
+        return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
+
+    if mn == "lahf":
+        reads_flags = True
+        writes.add("eax")
+        return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
+
+    if mn in ("cdq", "cqo", "cwd"):
+        reads.add("eax")
+        writes.add("edx")
+        if mn in ("cdq", "cqo"):
+            kills.add("edx")
+        return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
+
+    if mn in ("cbw", "cwde", "cdqe"):
+        reads.add("eax")
+        writes.add("eax")
+        return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
+
+    if mn in ("xlat", "xlatb"):
+        reads |= {"eax", "ebx"}
+        writes.add("eax")
+        return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
+
     if mn in ("push", "pushf", "pushfd", "pushfq"):
         if ops:
             reads |= _root_regs_in(ops[0])
+        if mn in ("pushf", "pushfd", "pushfq"):
+            reads_flags = True
         reads.add("esp")
         writes.add("esp")
         mem_side_effect = True
@@ -325,6 +426,8 @@ def _classify_insn_df(ins: core.Insn) -> tuple[
         reads.add("esp")
         writes.add("esp")
         mem_side_effect = True
+        if mn in ("popf", "popfd", "popfq"):
+            writes_flags = True
         if ops:
             dst = ops[0].lower()
             if "[" in dst:
@@ -337,28 +440,39 @@ def _classify_insn_df(ins: core.Insn) -> tuple[
                         kills.add(rf)
         return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
 
-    if mn in ("rep movsb", "rep movsd", "rep movsq", "movsb", "movsd", "movsq"):
-        reads |= {"esi", "edi", "ecx"}
-        writes |= {"esi", "edi", "ecx"}
-        mem_side_effect = True
-        return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
-
-    if mn in ("lodsb", "lodsw", "lodsd", "lodsq"):
-        reads.add("esi")
-        writes |= {"esi", "eax"}
-        if mn in ("lodsd", "lodsq"):
-            kills.add("eax")
-        return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
-
-    if mn in ("rdtsc", "cpuid"):
-        if mn == "cpuid":
-            reads |= {"eax", "ecx"}
-            writes |= {"eax", "ebx", "ecx", "edx"}
-            kills |= {"eax", "ebx", "ecx", "edx"}
-        else:
-            writes |= {"eax", "edx"}
-            kills |= {"eax", "edx"}
-        mem_side_effect = True
+    # String instructions with optional `rep`/`repe`/`repz`/`repne`/`repnz` prefix
+    mn_parts = mn.split()
+    str_base = mn_parts[-1] if mn_parts else ""
+    has_rep = len(mn_parts) >= 2 and mn_parts[0] in ("rep", "repe", "repz", "repne", "repnz")
+    if str_base in _STRING_OP_BASES:
+        if has_rep:
+            reads.add("ecx")
+            writes.add("ecx")
+        if str_base.startswith("movs"):
+            reads |= {"esi", "edi"}
+            writes |= {"esi", "edi"}
+            mem_side_effect = True
+        elif str_base.startswith("stos"):
+            reads |= {"eax", "edi"}
+            writes.add("edi")
+            mem_side_effect = True
+        elif str_base.startswith("scas"):
+            reads |= {"eax", "edi"}
+            writes.add("edi")
+            writes_flags = True
+            mem_side_effect = True
+        elif str_base.startswith("cmps"):
+            reads |= {"esi", "edi"}
+            writes |= {"esi", "edi"}
+            writes_flags = True
+            mem_side_effect = True
+        elif str_base.startswith("lods"):
+            reads.add("esi")
+            writes |= {"esi", "eax"}
+            if str_base in ("lodsd", "lodsq"):
+                kills.add("eax")
+            if has_rep:
+                mem_side_effect = True
         return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
 
     if pure_flag_op:
@@ -366,9 +480,17 @@ def _classify_insn_df(ins: core.Insn) -> tuple[
             reads |= _root_regs_in(op)
         return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
 
-    if mn in ("mov", "movzx", "movsx", "movsxd", "lea") and len(ops) == 2:
+    if mn in ("mov", "movabs", "movzx", "movsx", "movsxd", "lea") and len(ops) == 2:
         dst, src = ops[0].lower(), ops[1].lower()
         reads |= _root_regs_in(src)
+        # Preserve debug/control/segment register moves (`mov dr0, eax`, `mov eax, cr0`, `mov fs:[0], eax`)
+        if dst in _SYS_REG_TOKENS or src in _SYS_REG_TOKENS or "fs:" in dst or "gs:" in dst:
+            reads |= _root_regs_in(dst)
+            mem_side_effect = True
+            rf_s = core._root_fam(dst)
+            if rf_s:
+                writes.add(rf_s)
+            return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
         if "[" in dst:
             reads |= _root_regs_in(dst)
             mem_side_effect = True
@@ -392,7 +514,7 @@ def _classify_insn_df(ins: core.Insn) -> tuple[
                     kills.add(rf)
             return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
 
-    if mn == "xchg" and len(ops) == 2:
+    if mn in ("xchg", "xadd") and len(ops) == 2:
         for op in ops:
             reads |= _root_regs_in(op)
             if "[" in op:
@@ -403,6 +525,20 @@ def _classify_insn_df(ins: core.Insn) -> tuple[
                     writes.add(rf)
                     if rf == "esp":
                         mem_side_effect = True
+        return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
+
+    if mn == "cmpxchg" and len(ops) == 2:
+        reads.add("eax")
+        writes.add("eax")
+        for op in ops:
+            reads |= _root_regs_in(op)
+        if "[" in ops[0]:
+            mem_side_effect = True
+        else:
+            rf = core._root_fam(ops[0].lower())
+            if rf:
+                writes.add(rf)
+        writes_flags = True
         return reads, writes, kills, mem_side_effect, is_control, reads_flags, writes_flags, pure_flag_op
 
     if mn in ("mul", "imul", "div", "idiv") and len(ops) == 1:
@@ -433,11 +569,12 @@ def _classify_insn_df(ins: core.Insn) -> tuple[
 def chain_liveness(
     blocks_or_insns: list[core.Block] | list[core.Insn] | core.Block,
     live_out_regs: set[str] | None = None,
+    arch: core.Arch = core.Arch.X86,
 ) -> LivenessResult:
     """Run backward cross-block register & flag liveness analysis across a block or chain.
 
     Eliminates:
-      - ``SELF_NOP`` (``xchg r, r``, ``lea r, [r+0]``, ``nop``)
+      - ``SELF_NOP`` (``xchg r, r``, ``lea r, [r+0]``, ``nop``; preserves x64 ``mov r32, r32`` zero-ext)
       - ``DEAD_WRITE`` (register mutations whose target register is overwritten by a later
         full-register write before any intervening read, and whose flags are not consumed)
       - ``DEAD_FLAG`` (``cmp``/``test``/``bt`` whose flags are overwritten before any consumer)
@@ -467,7 +604,7 @@ def chain_liveness(
     tagged_rev: list[TaggedInsn] = []
 
     for ins in reversed(insns):
-        if _is_self_nop(ins):
+        if _is_self_nop(ins, arch=arch):
             tagged_rev.append(TaggedInsn(ins, "SELF_NOP"))
             continue
 
@@ -533,9 +670,12 @@ def chain_liveness(
     )
 
 
-def clean_insns(blocks_or_insns: list[core.Block] | list[core.Insn] | core.Block) -> list[core.Insn]:
+def clean_insns(
+    blocks_or_insns: list[core.Block] | list[core.Insn] | core.Block,
+    arch: core.Arch = core.Arch.X86,
+) -> list[core.Insn]:
     """Return only the live instructions after backward cross-block dead-code elimination."""
-    return list(chain_liveness(blocks_or_insns).surviving_insns)
+    return list(chain_liveness(blocks_or_insns, arch=arch).surviving_insns)
 
 
 # ---------------------------------------------------------------------------
@@ -592,11 +732,14 @@ def trace_stub_blocks(
     max_hops: int = 16,
     arch_override: core.Arch | None = None,
     follow_check_stack: bool = False,
+    profile: Any = None,
 ) -> list[core.Block]:
     """Trace a stub or handler chain from ``entry_rva``, following direct ``jmp`` edges,
     constant-folded indirect jumps, M4 ``IntelObfuscation`` ``call+add [esp]+ret``
-    pseudo-call jumps, and optionally M6 ``check_stack`` fast-path branches."""
+    pseudo-call jumps, VMP 3.8.x ``call -> pop; lea; jmp`` chains, and optionally M6
+    ``check_stack`` fast-path branches."""
     t_arch = arch_override if arch_override is not None else sample.arch
+    allow_call_pop = True if profile is None else bool(getattr(profile, "support_call_pop_lea_jmp", True))
     blocks: list[core.Block] = []
     seen: set[int] = set()
     cur: int | None = entry_rva
@@ -617,34 +760,77 @@ def trace_stub_blocks(
             cur = blk.target
             continue
         # Optionally follow M6 `check_stack` fast path (`ja/jae/jg/jge fast_dispatch` after `cmp vsp, esp+off`)
-        if (
-            follow_check_stack
-            and term in ("ja", "jae", "jg", "jge")
-            and blk.insns[-1].op_str.strip().startswith("0x")
-        ):
-            recent = [ins for prev_b in blocks[-2:] for ins in prev_b.insns]
-            has_sp_ref = any(
-                i.mnemonic.lower() in ("lea", "mov", "add")
-                and ("esp" in i.op_str.lower() or "rsp" in i.op_str.lower())
-                for i in recent
-            )
-            has_cmp = any(i.mnemonic.lower() == "cmp" for i in recent)
-            if has_sp_ref and has_cmp:
-                cand_jcc = int(blk.insns[-1].op_str.strip(), 16)
-                if 0 < cand_jcc < sample.size_of_image:
+        # or short intra-handler `VCRC32` bit-loop fallthroughs (`jae/jb` forward <= 12B, `loop` backward <= 24B)
+        if follow_check_stack and blk.insns[-1].op_str.strip().startswith("0x"):
+            last_ins = blk.insns[-1]
+            cand_jcc = int(last_ins.op_str.strip(), 16)
+            fallthrough = last_ins.va + last_ins.size
+            if term in ("ja", "jae", "jg", "jge"):
+                # Look back up to 4 blocks so split `lea rcx,[rsp+0x140]; jmp -> cmp rdi,rcx; jmp -> ja` resolves!
+                recent = [ins for prev_b in blocks[-4:] for ins in prev_b.insns]
+                has_sp_ref = any(
+                    i.mnemonic.lower() in ("lea", "mov", "add")
+                    and ("esp" in i.op_str.lower() or "rsp" in i.op_str.lower())
+                    for i in recent
+                )
+                has_cmp = any(i.mnemonic.lower() == "cmp" for i in recent)
+                if has_sp_ref and has_cmp and 0 < cand_jcc < sample.size_of_image:
                     cur = cand_jcc
                     continue
+                if 0 < cand_jcc - fallthrough <= 12 and 0 < cand_jcc < sample.size_of_image:
+                    cur = cand_jcc
+                    continue
+            elif term in ("loop", "loope", "loopne") and 0 < fallthrough - cand_jcc <= 32:
+                if 0 < fallthrough < sample.size_of_image:
+                    cur = fallthrough
+                    continue
         # Check M4 pseudo-call jump (`call next; ...; add [esp], delta; ret N`)
+        # and VMP 3.8.x out-of-line pseudo-call (`call callee -> pop reg; lea reg, [reg+disp]; jmp reg`)
+        # Note: `read_block` continues past `call`, so scan all `call 0x...` in `blk.insns` and
+        # truncate dead anti-disassembly tail bytes after the folding `call`!
+        followed_ro = False
+        for c_idx, c_ins in enumerate(blk.insns):
+            if c_ins.mnemonic.lower() == "call" and c_ins.op_str.strip().startswith("0x"):
+                callee = int(c_ins.op_str.strip(), 16)
+                ro_out = core._fold_ro_use_as_jmp(
+                    image, c_ins, callee, arch=t_arch, allow_call_pop_lea_jmp=allow_call_pop
+                )
+                if ro_out is not None and 0 < ro_out < sample.size_of_image:
+                    # Truncate dead bytes after the pseudo-call in `blocks[-1]`
+                    if c_idx + 1 < len(blk.insns):
+                        from dataclasses import replace as _dc_replace
+                        blocks[-1] = _dc_replace(
+                            blk,
+                            insns=blk.insns[:c_idx],
+                            end_reason="pseudo_call",
+                        )
+                    cur = ro_out
+                    followed_ro = True
+                    break
+                # VMP 3.8.x `call-as-push-jmp`: `call callee` where `callee`'s first instruction
+                # immediately overwrites `[rsp]`/`[esp]` with a register (`mov qword/dword ptr [rsp], reg`),
+                # acting as `push reg; jmp callee+len`! Keep `call` at end of `blocks[-1]` so SP decrements.
+                if allow_call_pop and 0 < callee < sample.size_of_image and sample.in_vmp(callee):
+                    callee_head = core.read_block(image, callee, max_insns=2, arch=t_arch)
+                    if callee_head.insns:
+                        ch0 = callee_head.insns[0]
+                        op0_low = (ch0.ops or "").lower().replace(" ", "")
+                        if ch0.mn == "mov" and (op0_low.startswith("qwordptr[rsp],") or op0_low.startswith("dwordptr[esp],")):
+                            from dataclasses import replace as _dc_replace
+                            blocks[-1] = _dc_replace(
+                                blk,
+                                insns=blk.insns[: c_idx + 1],
+                                end_reason="call_push_jmp",
+                            )
+                            cur = callee
+                            followed_ro = True
+                            break
+        if followed_ro:
+            continue
         ro_target = core._fold_ro_use_as_jmp(blk, t_arch)
         if ro_target is not None and 0 < ro_target < sample.size_of_image:
             cur = ro_target
             continue
-        if blk.insns[0].mnemonic.lower() == "call" and blk.insns[0].op_str.strip().startswith("0x"):
-            callee = int(blk.insns[0].op_str.strip(), 16)
-            ro_out = core._fold_ro_use_as_jmp(image, blk.insns[0], callee, arch=t_arch)
-            if ro_out is not None and 0 < ro_out < sample.size_of_image:
-                cur = ro_out
-                continue
         # Check constant-folded `push reg; ret` / `jmp reg` into within-module code
         if term == "ret" and len(blk.insns) >= 2 and blk.insns[-2].mnemonic.lower() == "push":
             reg = blk.insns[-2].op_str.strip().lower()
@@ -684,6 +870,7 @@ def resolve_stub_chain(
     authority: namer.SymbolAuthority | None = None,
     callsite_rva: int | None = None,
     max_hops: int = 16,
+    profile: Any = None,
 ) -> StubResolution:
     """Resolve a VMP relocation/import stub chain starting at ``entry_rva``.
 
@@ -695,8 +882,8 @@ def resolve_stub_chain(
       4. ``DATA_MOV_STUB`` (``is_mov_command``, ``mov reg, [IAT]``: NO ``xchg [esp], reg``!
          Returns to ``RETADDR + (c-5)`` with decrypted API VA in ``dest_reg``)
     """
-    blocks = trace_stub_blocks(image, sample, entry_rva, max_hops=max_hops)
-    liveness = chain_liveness(blocks)
+    blocks = trace_stub_blocks(image, sample, entry_rva, max_hops=max_hops, profile=profile)
+    liveness = chain_liveness(blocks, arch=sample.arch)
     ptr_size = 8 if sample.arch == core.Arch.X64 else 4
     mask = 0xFFFFFFFFFFFFFFFF if sample.arch == core.Arch.X64 else 0xFFFFFFFF
 
@@ -718,10 +905,15 @@ def resolve_stub_chain(
 
     # Check if a 1-byte prefix push (`push reg`) occurred at `callsite_rva - 1`
     prefix_pushed = False
-    if callsite_rva is not None and callsite_rva >= 1:
-        b_prev = image.read(callsite_rva - 1, 1)
-        if b_prev and 0x50 <= b_prev[0] <= 0x57:
-            prefix_pushed = True
+    callsite_is_call = False
+    if callsite_rva is not None:
+        b_cs = image.read(callsite_rva, 1)
+        if b_cs and b_cs[0] == 0xE8:
+            callsite_is_call = True
+        if callsite_rva >= 1:
+            b_prev = image.read(callsite_rva - 1, 1)
+            if b_prev and 0x50 <= b_prev[0] <= 0x57:
+                prefix_pushed = True
     else:
         # Also detect prefix-split stub structurally: first live instruction is `pop reg`
         # or `xchg [esp], reg` without a preceding `push` in the stub
@@ -738,7 +930,13 @@ def resolve_stub_chain(
     #   - None: unknown
     sp = 0
     stack: dict[int, Any] = {}
-    if prefix_pushed:
+    if callsite_is_call:
+        # A `call` (`0xE8`) ALWAYS places caller return address at `[esp/rsp + 0]`.
+        # If preceded by `push reg` (`0x50..0x57`), the pushed scratch slot sits at `[esp/rsp + ptr_size]`.
+        stack[0] = ("RETADDR", 0)
+        if prefix_pushed:
+            stack[ptr_size] = ("SCRATCH", 0)
+    elif prefix_pushed:
         stack[0] = ("SCRATCH", 0)
         stack[ptr_size] = ("RETADDR", 0)
     else:
@@ -803,7 +1001,7 @@ def resolve_stub_chain(
         )
 
         for ins in blk.insns:
-            if _is_self_nop(ins):
+            if _is_self_nop(ins, arch=sample.arch):
                 continue
             mn = ins.mnemonic.lower()
             ops = [p.strip() for p in ins.op_str.split(",") if p.strip()]
@@ -811,7 +1009,7 @@ def resolve_stub_chain(
             if is_ro_pseudo_call and mn in ("call", "ret", "retn"):
                 if mn == "call":
                     sp -= ptr_size
-                    stack[sp] = (sample.image_base + ins.rva + ins.size) & mask
+                    stack[sp] = (eff_base + ins.rva + ins.size) & mask
                 elif mn in ("ret", "retn"):
                     imm_pop = (_parse_int_tok(ops[0]) or 0) if ops else 0
                     sp += ptr_size + imm_pop
@@ -839,7 +1037,7 @@ def resolve_stub_chain(
                     if not isinstance(val, int):
                         reg_derived_from_table.pop(rf, None)
 
-            elif mn == "mov" and len(ops) == 2:
+            elif mn in ("mov", "movabs") and len(ops) == 2:
                 dst, src = ops[0].lower(), ops[1].lower()
                 dst_rf = core._root_fam(dst) if "[" not in dst else None
                 src_rf = core._root_fam(src) if "[" not in src else None
@@ -848,8 +1046,11 @@ def resolve_stub_chain(
                 src_val: Any = None
                 table_origin: tuple[int, int, int] | None = None
                 if src_rf:
-                    src_val = regs.get(src_rf)
-                    table_origin = reg_derived_from_table.get(src_rf)
+                    if src not in _FULL_REGS_32_64:
+                        src_val = None
+                    else:
+                        src_val = regs.get(src_rf)
+                        table_origin = reg_derived_from_table.get(src_rf)
                 elif "[" in src:
                     base, disp = _eval_mem_addr(src)
                     if base == "esp":
@@ -888,7 +1089,10 @@ def resolve_stub_chain(
 
                 # Write destination
                 if dst_rf:
-                    if dst_rf == "esp" and isinstance(src_val, int):
+                    if dst not in _FULL_REGS_32_64:
+                        regs[dst_rf] = None
+                        reg_derived_from_table.pop(dst_rf, None)
+                    elif dst_rf == "esp" and isinstance(src_val, int):
                         sp = src_val
                     else:
                         regs[dst_rf] = src_val
@@ -924,6 +1128,12 @@ def resolve_stub_chain(
                             last_decrypt_key = new_k
                         else:
                             reg_derived_from_table.pop(dst_rf, None)
+                elif dst_rf and (profile is None or bool(getattr(profile, "allow_registerless_lea_slot", True))):
+                    # VMP 3.8–3.11+ x86 import stubs use registerless `lea reg, [0x442acf]`
+                    m_abs_lea = re.search(r"\[\s*(0x[0-9a-fA-F]+|\d+)\s*\]", ops[1])
+                    if m_abs_lea:
+                        regs[dst_rf] = (_parse_int_tok(m_abs_lea.group(1)) or 0) & mask
+                        reg_derived_from_table.pop(dst_rf, None)
 
             elif mn in ("add", "sub", "xor") and len(ops) == 2:
                 dst, src = ops[0].lower(), ops[1].lower()
@@ -980,6 +1190,7 @@ def resolve_stub_chain(
                         old_r = regs.get(rf)
                         stack[sp + disp] = old_r
                         regs[rf] = old_s
+                        reg_derived_from_table.pop(rf, None)
                 else:
                     rf0, rf1 = core._root_fam(op0), core._root_fam(op1)
                     if rf0 and rf1:
@@ -991,8 +1202,58 @@ def resolve_stub_chain(
                         if t0 is not None:
                             reg_derived_from_table[rf1] = t0
 
+            elif mn in ("and", "or", "rol", "ror", "shl", "sal", "shr", "sar") and len(ops) == 2:
+                dst, src = ops[0].lower(), ops[1].lower()
+                dst_rf = core._root_fam(dst) if "[" not in dst else None
+                src_rf = core._root_fam(src) if "[" not in src else None
+                rhs = regs.get(src_rf) if src_rf else _parse_int_tok(src)
+                if dst_rf:
+                    cur_v = regs.get(dst_rf)
+                    w_b = _infer_reg_width_bits(dst)
+                    if dst in _FULL_REGS_32_64 and isinstance(cur_v, int) and isinstance(rhs, int):
+                        b_mask = (1 << w_b) - 1
+                        sh_m = 63 if w_b >= 64 else 31
+                        if mn == "and":
+                            regs[dst_rf] = (cur_v & rhs) & b_mask
+                        elif mn == "or":
+                            regs[dst_rf] = (cur_v | rhs) & b_mask
+                        elif mn == "rol":
+                            regs[dst_rf] = _rol(cur_v, rhs, w_b)
+                        elif mn == "ror":
+                            regs[dst_rf] = _ror(cur_v, rhs, w_b)
+                        elif mn in ("shl", "sal"):
+                            regs[dst_rf] = (cur_v << (rhs & sh_m)) & b_mask
+                        elif mn == "shr":
+                            regs[dst_rf] = (cur_v & b_mask) >> (rhs & sh_m)
+                        elif mn == "sar":
+                            s_bit = 1 << (w_b - 1)
+                            s_cur = (cur_v - (1 << w_b)) if (cur_v & s_bit) else (cur_v & b_mask)
+                            regs[dst_rf] = (s_cur >> (rhs & sh_m)) & b_mask
+                    else:
+                        regs[dst_rf] = None
+                        reg_derived_from_table.pop(dst_rf, None)
+
+            elif mn == "bswap" and len(ops) == 1 and "[" not in ops[0]:
+                dst = ops[0].lower()
+                dst_rf = core._root_fam(dst)
+                if dst_rf:
+                    cur_v = regs.get(dst_rf)
+                    w_b = _infer_reg_width_bits(dst)
+                    if dst in _FULL_REGS_32_64 and isinstance(cur_v, int):
+                        regs[dst_rf] = _bswap(cur_v, w_b)
+                    else:
+                        regs[dst_rf] = None
+                        reg_derived_from_table.pop(dst_rf, None)
+
             elif mn in ("ret", "retn"):
                 ret_pop_bytes = (_parse_int_tok(ops[0]) or 0) if ops else 0
+
+            elif ops and "[" not in ops[0] and mn not in ("cmp", "test", "bt", "jmp", "ljmp", "call") and not mn.startswith("j"):
+                # Conservatively invalidate destination register on any unmodelled mutating instruction
+                dst_rf = core._root_fam(ops[0].lower())
+                if dst_rf:
+                    regs[dst_rf] = None
+                    reg_derived_from_table.pop(dst_rf, None)
 
     # Evaluate final state at chain exit
     top_val = stack.get(sp)
@@ -1102,15 +1363,17 @@ def resolve_all_stubs(
         arch=sample.arch,
         host_name=sample.path.name,
     )
-    if image_path is not None and (Path(image_path).parent / "modules.json").exists():
-        authority._load_modules_json(Path(image_path).parent / "modules.json")
+    authority.add_search_dir(sample.path.parent, high_priority=True)
+    mod_json_p = core.find_modules_json(image_path)
+    if mod_json_p is not None:
+        authority._load_modules_json(mod_json_p)
 
     if entry_rva is not None:
         raw_e = int(str(entry_rva), 0) if isinstance(entry_rva, str) else int(entry_rva)
         eff_b = core.effective_image_base(image, sample)
-        if raw_e >= sample.size_of_image and raw_e >= eff_b:
+        if eff_b <= raw_e < eff_b + sample.size_of_image:
             e_rva = raw_e - eff_b
-        elif raw_e >= sample.size_of_image and raw_e >= sample.image_base:
+        elif sample.image_base <= raw_e < sample.image_base + sample.size_of_image:
             e_rva = raw_e - sample.image_base
         else:
             e_rva = raw_e
@@ -1131,6 +1394,77 @@ def resolve_all_stubs(
     for e in entries:
         target_to_callsites.setdefault(e.target_rva, []).append(e.callsite_rva)
 
+    # Always harvest direct non-VM code (`E8 <rel32>` & `50..57 E8 <rel32>`) calls targeting
+    # anomalous VM sections (VMP 3.5–3.11+ mixes `90 E9`, `E8 <rel32> <junk>`, and `50..57 E8`
+    # prefix-split inline import stubs). Using a fast byte scan avoids linear disassembly desync
+    # across 1-byte fake trailers (such as `0xC3` ret).
+    from . import profiles as _profiles
+    _prof, _ = _profiles.classify_vmp_version(sample, image=image)
+    classic_targets = set(target_to_callsites.keys())
+    harvested_e8_targets: set[int] = set()
+    has_anomalous_secs = any(s.name_is_anomalous for s in sample.sections)
+    if has_anomalous_secs:
+        if _prof.allow_non_nop_callsite_trailer:
+            # Drop `.text`-internal accidental `90 E9` byte matches on VMP 3.8+ binaries.
+            target_to_callsites = {
+                t_k: cs_v
+                for t_k, cs_v in target_to_callsites.items()
+                if (s_k := sample.section_of(t_k)) is not None and s_k.name_is_anomalous
+            }
+            classic_targets = set(target_to_callsites.keys())
+        vm_enter_set = {ve.enter_rva for ve in (ctx.vm_enters if ctx is not None else ())}
+        code_secs = [
+            s for s in sample.sections
+            if not s.name_is_anomalous
+            and s.name.lower() not in (".rdata", ".data", ".rsrc", ".reloc", ".pdata", ".idata", ".edata", ".tls", ".bss")
+        ]
+        mask_s = 0xFFFFFFFFFFFFFFFF if sample.arch is core.Arch.X64 else core.MASK32
+        md_s = core._md_for(sample.arch)
+        _STUB_HEAD_MNS = frozenset({
+            "push", "pop", "xchg", "jmp", "lea", "mov", "movabs", "nop",
+            "pushf", "pushfd", "pushfq", "add", "sub", "xor", "clc", "stc", "cmc",
+            "inc", "dec", "not", "neg", "cmp", "test", "bt", "btc", "btr", "bts",
+        })
+        checked_candidate_tv: dict[int, bool] = {}
+        for code_sec in code_secs:
+            raw_t = core.section_bytes(image, code_sec)
+            n_t = len(raw_t)
+            pos_e8 = 0
+            lim_e8 = n_t - 5
+            while pos_e8 < lim_e8:
+                i = raw_t.find(b"\xe8", pos_e8)
+                if i < 0 or i >= lim_e8:
+                    break
+                pos_e8 = i + 1
+                cs_rva_e8 = code_sec.va + i
+                rel_e8 = struct.unpack_from("<i", raw_t, i + 1)[0]
+                tv_s = (cs_rva_e8 + 5 + rel_e8) & mask_s
+                if tv_s in vm_enter_set or not (0 < tv_s < sample.size_of_image):
+                    continue
+                t_sec = sample.section_of(tv_s)
+                if t_sec is None or not t_sec.name_is_anomalous:
+                    continue
+                ok_tv = checked_candidate_tv.get(tv_s)
+                if ok_tv is None:
+                    ok_tv = True
+                    head_b = image.read(tv_s, 16) or b""
+                    if len(head_b) >= 10 and head_b[0] == 0x68 and head_b[5] in (0xE8, 0xE9):
+                        ok_tv = False
+                    else:
+                        first_i = next(iter(md_s.disasm(head_b, tv_s, count=1)), None)
+                        if first_i is None or first_i.mnemonic.lower() not in _STUB_HEAD_MNS:
+                            ok_tv = False
+                        elif core.resolve_entry_trampoline(image, sample, tv_s, max_hops=4, profile=_prof) is not None:
+                            ok_tv = False
+                    checked_candidate_tv[tv_s] = ok_tv
+                if not ok_tv:
+                    continue
+                if tv_s not in classic_targets:
+                    harvested_e8_targets.add(tv_s)
+                cs_bucket = target_to_callsites.setdefault(tv_s, [])
+                if cs_rva_e8 not in cs_bucket:
+                    cs_bucket.append(cs_rva_e8)
+
     unique_targets = sorted(target_to_callsites.keys())
     checked_targets = unique_targets[:limit] if limit > 0 else unique_targets
 
@@ -1138,6 +1472,7 @@ def resolve_all_stubs(
     by_symbol_kind: Counter[str] = Counter()
     raw_resolutions: list[tuple[StubResolution, list[int]]] = []
     resolved_cnt = 0
+    mutated_func_cnt = 0
 
     for t_rva in checked_targets:
         cs_list = target_to_callsites[t_rva]
@@ -1147,7 +1482,42 @@ def resolve_all_stubs(
             t_rva,
             authority=None,
             callsite_rva=cs_list[0] if cs_list else None,
+            profile=_prof,
         )
+        # On `.text` harvested `E8` calls (not classic `90 E9` import thunks), distinguish direct
+        # calls to mutated native functions (which never touch an IAT slot) from true unresolved
+        # import stubs.
+        if (
+            not res.resolved
+            and t_rva in harvested_e8_targets
+            and res.table_slot_va is None
+            and (
+                _prof.allow_non_nop_callsite_trailer
+                or (
+                    res.chain_blocks
+                    and any(
+                        (sample.section_of(b) is not None and not sample.section_of(b).name_is_anomalous)
+                        for b in res.chain_blocks
+                    )
+                )
+            )
+        ):
+            res = StubResolution(
+                entry_rva=res.entry_rva,
+                stub_type="MUTATED_FUNC_CALL",
+                target_va=None,
+                dest_reg=None,
+                retaddr_delta=res.retaddr_delta,
+                ret_pop_bytes=res.ret_pop_bytes,
+                table_slot_va=None,
+                table_raw_val=None,
+                decrypt_key=None,
+                chain_blocks=res.chain_blocks,
+                liveness=res.liveness,
+                symbol=None,
+                reason="Direct call into mutated native function body (not an import stub)",
+            )
+            mutated_func_cnt += 1
         raw_resolutions.append((res, cs_list))
         by_type[res.stub_type] += 1
         if res.resolved:
@@ -1169,6 +1539,7 @@ def resolve_all_stubs(
         d["sample_callsites"] = [f"0x{c:X}" for c in cs_list[:5]]
         results.append(d)
 
+    import_stub_denom = max(0, len(checked_targets) - mutated_func_cnt)
     return {
         "sample": str(sample.path),
         "arch": sample.arch.value,
@@ -1177,8 +1548,10 @@ def resolve_all_stubs(
         "mode": "batch",
         "total_unique_entry_targets": len(unique_targets),
         "total_entries_checked": len(checked_targets),
+        "import_stub_candidates": import_stub_denom,
+        "mutated_func_calls_excluded": mutated_func_cnt,
         "resolved_count": resolved_cnt,
-        "resolution_rate": round(resolved_cnt / len(checked_targets), 4) if checked_targets else 0.0,
+        "resolution_rate": round(resolved_cnt / import_stub_denom, 4) if import_stub_denom else 0.0,
         "by_stub_type": dict(by_type),
         "by_symbol_kind": dict(by_symbol_kind),
         "results": results,
@@ -1247,6 +1620,7 @@ def _infer_reg_width_bits(reg_tok: str) -> int:
 
 def extract_addr_chain(
     blocks_or_insns: list[core.Block] | list[core.Insn] | core.Block,
+    arch: core.Arch = core.Arch.X86,
 ) -> dict[str, Any]:
     """Extract the M5 ``ValueCryptor``/``OpcodeCryptor`` 10-operator decryption chain
     and VIP bytecode direction from a handler block or chain.
@@ -1254,7 +1628,7 @@ def extract_addr_chain(
     Also detects the x64 32-bit rolling key update idiom from ``intel.cc:27814``:
       ``push crypt_reg64; xor/add/sub dword ptr [rsp], val_reg32; pop crypt_reg64``
     """
-    liv = chain_liveness(blocks_or_insns)
+    liv = chain_liveness(blocks_or_insns, arch=arch)
     insns = list(liv.surviving_insns)
 
     # Identify VIP load register and rolling key register heuristics
@@ -1516,8 +1890,107 @@ def eval_addr_chain(
 class SymExpr:
     bits: int = 32
 
-    def render(self) -> str:
+    def render(self, *, _budget: list[int] | None = None) -> str:
         raise NotImplementedError
+
+
+def _sym_dag_size(expr: SymExpr, limit: int = 256) -> tuple[int, int]:
+    """Return ``(unique_dag_nodes, max_depth)`` with O(min(|V|, limit)) memoized traversal."""
+    depths: dict[int, int] = {}
+    stack: list[tuple[SymExpr, bool]] = [(expr, False)]
+    while stack:
+        node, expanded = stack.pop()
+        nid = id(node)
+        if nid in depths:
+            continue
+        if expanded:
+            if isinstance(node, (SymConst, SymVar)):
+                depths[nid] = 1
+            elif isinstance(node, SymSlice):
+                depths[nid] = 1 + depths.get(id(node.expr), 1)
+            elif isinstance(node, SymConcat):
+                depths[nid] = 1 + max(depths.get(id(node.hi_expr), 1), depths.get(id(node.lo_expr), 1))
+            elif isinstance(node, SymUnary):
+                depths[nid] = 1 + depths.get(id(node.operand), 1)
+            elif isinstance(node, SymBin):
+                depths[nid] = 1 + max(depths.get(id(node.left), 1), depths.get(id(node.right), 1))
+            elif isinstance(node, SymMem):
+                depths[nid] = 1 + depths.get(id(node.addr), 1)
+            else:
+                depths[nid] = 1
+            if len(depths) > limit:
+                return (len(depths), max(depths.values(), default=1))
+            continue
+        stack.append((node, True))
+        if isinstance(node, SymSlice):
+            if id(node.expr) not in depths:
+                stack.append((node.expr, False))
+        elif isinstance(node, SymConcat):
+            if id(node.lo_expr) not in depths:
+                stack.append((node.lo_expr, False))
+            if id(node.hi_expr) not in depths:
+                stack.append((node.hi_expr, False))
+        elif isinstance(node, SymUnary):
+            if id(node.operand) not in depths:
+                stack.append((node.operand, False))
+        elif isinstance(node, SymBin):
+            if id(node.right) not in depths:
+                stack.append((node.right, False))
+            if id(node.left) not in depths:
+                stack.append((node.left, False))
+        elif isinstance(node, SymMem):
+            if id(node.addr) not in depths:
+                stack.append((node.addr, False))
+    return (len(depths), depths.get(id(expr), 1))
+
+
+def _sym_tree_size(expr: SymExpr, limit: int = 2048) -> int:
+    """Return expanded tree node count capped at ``limit`` without exponential blowup."""
+    sizes: dict[int, int] = {}
+    stack: list[tuple[SymExpr, bool]] = [(expr, False)]
+    while stack:
+        node, expanded = stack.pop()
+        nid = id(node)
+        if nid in sizes:
+            continue
+        if expanded:
+            if isinstance(node, (SymConst, SymVar)):
+                s = 1
+            elif isinstance(node, SymSlice):
+                s = 1 + sizes.get(id(node.expr), 1)
+            elif isinstance(node, SymConcat):
+                s = 1 + sizes.get(id(node.hi_expr), 1) + sizes.get(id(node.lo_expr), 1)
+            elif isinstance(node, SymUnary):
+                s = 1 + sizes.get(id(node.operand), 1)
+            elif isinstance(node, SymBin):
+                s = 1 + sizes.get(id(node.left), 1) + sizes.get(id(node.right), 1)
+            elif isinstance(node, SymMem):
+                s = 1 + sizes.get(id(node.addr), 1)
+            else:
+                s = 1
+            sizes[nid] = min(s, limit)
+            continue
+        stack.append((node, True))
+        if isinstance(node, SymSlice):
+            if id(node.expr) not in sizes:
+                stack.append((node.expr, False))
+        elif isinstance(node, SymConcat):
+            if id(node.lo_expr) not in sizes:
+                stack.append((node.lo_expr, False))
+            if id(node.hi_expr) not in sizes:
+                stack.append((node.hi_expr, False))
+        elif isinstance(node, SymUnary):
+            if id(node.operand) not in sizes:
+                stack.append((node.operand, False))
+        elif isinstance(node, SymBin):
+            if id(node.right) not in sizes:
+                stack.append((node.right, False))
+            if id(node.left) not in sizes:
+                stack.append((node.left, False))
+        elif isinstance(node, SymMem):
+            if id(node.addr) not in sizes:
+                stack.append((node.addr, False))
+    return sizes.get(id(expr), 1)
 
 
 @dataclass(frozen=True)
@@ -1525,7 +1998,7 @@ class SymConst(SymExpr):
     val: int
     bits: int = 32
 
-    def render(self) -> str:
+    def render(self, *, _budget: list[int] | None = None) -> str:
         mask = (1 << self.bits) - 1
         return f"0x{self.val & mask:X}"
 
@@ -1535,7 +2008,7 @@ class SymVar(SymExpr):
     name: str
     bits: int = 32
 
-    def render(self) -> str:
+    def render(self, *, _budget: list[int] | None = None) -> str:
         return self.name
 
 
@@ -1549,8 +2022,12 @@ class SymSlice(SymExpr):
     def bits(self) -> int:  # type: ignore[override]
         return self.hi - self.lo + 1
 
-    def render(self) -> str:
-        return f"{self.expr.render()}[{self.hi}:{self.lo}]"
+    def render(self, *, _budget: list[int] | None = None) -> str:
+        b = _budget if _budget is not None else [512]
+        if b[0] <= 0:
+            return "<expr_truncated>"
+        b[0] -= 1
+        return f"{self.expr.render(_budget=b)}[{self.hi}:{self.lo}]"
 
 
 @dataclass(frozen=True)
@@ -1559,8 +2036,12 @@ class SymConcat(SymExpr):
     lo_expr: SymExpr
     bits: int = 32
 
-    def render(self) -> str:
-        return f"Concat({self.hi_expr.render()}, {self.lo_expr.render()})"
+    def render(self, *, _budget: list[int] | None = None) -> str:
+        b = _budget if _budget is not None else [512]
+        if b[0] <= 0:
+            return "<expr_truncated>"
+        b[0] -= 1
+        return f"Concat({self.hi_expr.render(_budget=b)}, {self.lo_expr.render(_budget=b)})"
 
 
 @dataclass(frozen=True)
@@ -1569,19 +2050,27 @@ class SymUnary(SymExpr):
     operand: SymExpr
     bits: int = 32
 
-    def render(self) -> str:
-        return f"({self.op}{self.operand.render()})"
+    def render(self, *, _budget: list[int] | None = None) -> str:
+        b = _budget if _budget is not None else [512]
+        if b[0] <= 0:
+            return "<expr_truncated>"
+        b[0] -= 1
+        return f"({self.op}{self.operand.render(_budget=b)})"
 
 
 @dataclass(frozen=True)
 class SymBin(SymExpr):
-    op: str  # "+", "-", "^", "&", "|", "<<", ">>"
+    op: str  # "+", "-", "*", "^", "&", "|", "<<", ">>"
     left: SymExpr
     right: SymExpr
     bits: int = 32
 
-    def render(self) -> str:
-        return f"({self.left.render()} {self.op} {self.right.render()})"
+    def render(self, *, _budget: list[int] | None = None) -> str:
+        b = _budget if _budget is not None else [512]
+        if b[0] <= 0:
+            return "<expr_truncated>"
+        b[0] -= 1
+        return f"({self.left.render(_budget=b)} {self.op} {self.right.render(_budget=b)})"
 
 
 @dataclass(frozen=True)
@@ -1589,21 +2078,48 @@ class SymMem(SymExpr):
     addr: SymExpr
     bits: int = 32
 
-    def render(self) -> str:
-        return f"Mem{self.bits}[{self.addr.render()}]"
+    def render(self, *, _budget: list[int] | None = None) -> str:
+        b = _budget if _budget is not None else [512]
+        if b[0] <= 0:
+            return "<expr_truncated>"
+        b[0] -= 1
+        return f"Mem{self.bits}[{self.addr.render(_budget=b)}]"
 
 
-def simplify_sym(expr: SymExpr) -> SymExpr:
+def simplify_sym(expr: SymExpr, _memo: dict[int, SymExpr] | None = None) -> SymExpr:
     """Recursively simplify a symbolic AST node using modular arithmetic,
-    sub-register bit-slice identities, and De Morgan universal gate laws (O4)."""
+    sub-register bit-slice identities, and De Morgan universal gate laws (O4).
+
+    Memoizes both per-call DAG node identity (preventing O(2^N) traversal on shared
+    diamond DAGs) and completion on immutable ``SymExpr`` results.
+    """
+    if isinstance(expr, (SymConst, SymVar)):
+        return expr
+    if getattr(expr, "_vmplens_simp", False):
+        return expr
+    memo = _memo if _memo is not None else {}
+    eid = id(expr)
+    if eid in memo:
+        return memo[eid]
+    res = _simplify_sym_impl(expr, memo)
+    if not isinstance(res, (SymConst, SymVar)):
+        try:
+            object.__setattr__(res, "_vmplens_simp", True)
+        except Exception:
+            pass
+    memo[eid] = res
+    return res
+
+
+def _simplify_sym_impl(expr: SymExpr, memo: dict[int, SymExpr]) -> SymExpr:
     if isinstance(expr, (SymConst, SymVar)):
         return expr
 
     if isinstance(expr, SymMem):
-        return SymMem(simplify_sym(expr.addr), expr.bits)
+        return SymMem(simplify_sym(expr.addr, memo), expr.bits)
 
     if isinstance(expr, SymSlice):
-        inner = simplify_sym(expr.expr)
+        inner = simplify_sym(expr.expr, memo)
         w = expr.hi - expr.lo + 1
         if expr.lo == 0 and expr.hi == inner.bits - 1:
             return inner
@@ -1612,14 +2128,14 @@ def simplify_sym(expr: SymExpr) -> SymExpr:
         if isinstance(inner, SymConcat):
             lo_w = inner.lo_expr.bits
             if expr.hi < lo_w:
-                return simplify_sym(SymSlice(inner.lo_expr, expr.hi, expr.lo))
+                return simplify_sym(SymSlice(inner.lo_expr, expr.hi, expr.lo), memo)
             if expr.lo >= lo_w:
-                return simplify_sym(SymSlice(inner.hi_expr, expr.hi - lo_w, expr.lo - lo_w))
+                return simplify_sym(SymSlice(inner.hi_expr, expr.hi - lo_w, expr.lo - lo_w), memo)
         return SymSlice(inner, expr.hi, expr.lo)
 
     if isinstance(expr, SymConcat):
-        h = simplify_sym(expr.hi_expr)
-        l = simplify_sym(expr.lo_expr)
+        h = simplify_sym(expr.hi_expr, memo)
+        l = simplify_sym(expr.lo_expr, memo)
         if isinstance(h, SymConst) and isinstance(l, SymConst):
             l_mask = (1 << l.bits) - 1
             return SymConst(((h.val << l.bits) | (l.val & l_mask)) & ((1 << expr.bits) - 1), expr.bits)
@@ -1629,11 +2145,11 @@ def simplify_sym(expr: SymExpr) -> SymExpr:
             and h.expr == l.expr
             and l.hi + 1 == h.lo
         ):
-            return simplify_sym(SymSlice(h.expr, h.hi, l.lo))
+            return simplify_sym(SymSlice(h.expr, h.hi, l.lo), memo)
         return SymConcat(h, l, expr.bits)
 
     if isinstance(expr, SymUnary):
-        sub = simplify_sym(expr.operand)
+        sub = simplify_sym(expr.operand, memo)
         mask = (1 << expr.bits) - 1
         if isinstance(sub, SymConst):
             if expr.op == "~":
@@ -1643,33 +2159,55 @@ def simplify_sym(expr: SymExpr) -> SymExpr:
         # Double negation: ~(~x) -> x, -(-x) -> x
         if isinstance(sub, SymUnary) and sub.op == expr.op:
             return sub.operand
+        # Two's-complement unary bridges (exact mod 2^bits):
+        #   -(~x) == x + 1
+        #   ~(-x) == x - 1
+        #   -(a - b) == b - a
+        #   ~(c - x) == x - (c + 1),  ~(x - c) == (c - 1) - x
+        if expr.op == "-" and isinstance(sub, SymUnary) and sub.op == "~":
+            return simplify_sym(SymBin("+", sub.operand, SymConst(1, expr.bits), expr.bits), memo)
+        if expr.op == "~" and isinstance(sub, SymUnary) and sub.op == "-":
+            return simplify_sym(SymBin("-", sub.operand, SymConst(1, expr.bits), expr.bits), memo)
+        if expr.op == "-" and isinstance(sub, SymBin) and sub.op == "-":
+            return simplify_sym(SymBin("-", sub.right, sub.left, expr.bits), memo)
+        if expr.op == "~" and isinstance(sub, SymBin) and sub.op == "-":
+            if isinstance(sub.left, SymConst):
+                return simplify_sym(SymBin("-", sub.right, SymConst((sub.left.val + 1) & mask, expr.bits), expr.bits), memo)
+            if isinstance(sub.right, SymConst):
+                return simplify_sym(SymBin("-", SymConst((sub.right.val - 1) & mask, expr.bits), sub.left, expr.bits), memo)
         # De Morgan's Laws:
-        #   ~(~a & ~b) -> (a | b)
-        #   ~(~a | ~b) -> (a & b)
-        #   ~(a & b) where one side is ~x
         if expr.op == "~" and isinstance(sub, SymBin) and sub.op in ("&", "|"):
             dual_op = "|" if sub.op == "&" else "&"
             if isinstance(sub.left, SymUnary) and sub.left.op == "~" and isinstance(sub.right, SymUnary) and sub.right.op == "~":
-                return simplify_sym(SymBin(dual_op, sub.left.operand, sub.right.operand, expr.bits))
+                return simplify_sym(SymBin(dual_op, sub.left.operand, sub.right.operand, expr.bits), memo)
             if isinstance(sub.left, SymUnary) and sub.left.op == "~":
-                return simplify_sym(SymBin(dual_op, sub.left.operand, SymUnary("~", sub.right, expr.bits), expr.bits))
+                return simplify_sym(SymBin(dual_op, sub.left.operand, SymUnary("~", sub.right, expr.bits), expr.bits), memo)
             if isinstance(sub.right, SymUnary) and sub.right.op == "~":
-                return simplify_sym(SymBin(dual_op, SymUnary("~", sub.left, expr.bits), sub.right.operand, expr.bits))
+                return simplify_sym(SymBin(dual_op, SymUnary("~", sub.left, expr.bits), sub.right.operand, expr.bits), memo)
+        # Universal VMP subtraction identity (`VNOR + VADD`):
+        if expr.op == "~" and isinstance(sub, SymBin) and sub.op == "+":
+            if isinstance(sub.left, SymUnary) and sub.left.op == "~":
+                return simplify_sym(SymBin("-", sub.left.operand, sub.right, expr.bits), memo)
+            if isinstance(sub.right, SymUnary) and sub.right.op == "~":
+                return simplify_sym(SymBin("-", sub.right.operand, sub.left, expr.bits), memo)
         return SymUnary(expr.op, sub, expr.bits)
 
     if isinstance(expr, SymBin):
-        lhs = simplify_sym(expr.left)
-        rhs = simplify_sym(expr.right)
+        lhs = simplify_sym(expr.left, memo)
+        rhs = simplify_sym(expr.right, memo)
         mask = (1 << expr.bits) - 1
         op = expr.op
 
         # Both constants
+        sh_mask = 63 if expr.bits > 32 else 31
         if isinstance(lhs, SymConst) and isinstance(rhs, SymConst):
             lv, rv = lhs.val & mask, rhs.val & mask
             if op == "+":
                 return SymConst((lv + rv) & mask, expr.bits)
             if op == "-":
                 return SymConst((lv - rv) & mask, expr.bits)
+            if op == "*":
+                return SymConst((lv * rv) & mask, expr.bits)
             if op == "^":
                 return SymConst((lv ^ rv) & mask, expr.bits)
             if op == "&":
@@ -1677,40 +2215,111 @@ def simplify_sym(expr: SymExpr) -> SymExpr:
             if op == "|":
                 return SymConst((lv | rv) & mask, expr.bits)
             if op == "<<":
-                return SymConst((lv << (rv & 63)) & mask, expr.bits)
+                return SymConst((lv << (rv & sh_mask)) & mask, expr.bits)
             if op == ">>":
-                return SymConst((lv >> (rv & 63)) & mask, expr.bits)
+                return SymConst((lv >> (rv & sh_mask)) & mask, expr.bits)
 
         # Algebraic identities
         if isinstance(rhs, SymConst):
             rv = rhs.val & mask
             if rv == 0 and op in ("+", "-", "^", "|", "<<", ">>"):
                 return lhs
-            if rv == 0 and op == "&":
+            if rv == 0 and op in ("&", "*"):
                 return SymConst(0, expr.bits)
+            if rv == 1 and op == "*":
+                return lhs
             if rv == mask and op == "&":
                 return lhs
             if rv == mask and op == "|":
                 return SymConst(mask, expr.bits)
             if rv == mask and op == "^":
                 return simplify_sym(SymUnary("~", lhs, expr.bits))
+        if isinstance(lhs, SymConst):
+            lv = lhs.val & mask
+            if lv == 0 and op in ("&", "*"):
+                return SymConst(0, expr.bits)
+            if lv == 1 and op == "*":
+                return rhs
+            if lv == 0 and op in ("+", "^", "|"):
+                return rhs
 
-        if lhs == rhs:
+        if op in ("^", "-", "&", "|") and (lhs is rhs or lhs == rhs):
             if op in ("^", "-"):
                 return SymConst(0, expr.bits)
-            if op in ("&", "|"):
-                return lhs
+            return lhs
 
-        # Associative constant folding: (x + c1) + c2 -> x + (c1 + c2), (x ^ c1) ^ c2 -> x ^ (c1 ^ c2)
-        if isinstance(rhs, SymConst) and isinstance(lhs, SymBin) and isinstance(lhs.right, SymConst):
-            if op == "+" and lhs.op == "+":
-                return simplify_sym(SymBin("+", lhs.left, SymConst((lhs.right.val + rhs.val) & mask, expr.bits), expr.bits))
-            if op == "+" and lhs.op == "-":
-                return simplify_sym(SymBin("+", lhs.left, SymConst((rhs.val - lhs.right.val) & mask, expr.bits), expr.bits))
-            if op == "-" and lhs.op == "+":
-                return simplify_sym(SymBin("+", lhs.left, SymConst((lhs.right.val - rhs.val) & mask, expr.bits), expr.bits))
-            if op == "^" and lhs.op == "^":
-                return simplify_sym(SymBin("^", lhs.left, SymConst((lhs.right.val ^ rhs.val) & mask, expr.bits), expr.bits))
+        # Normalize unary negation & two's-complement bitwise NOT with constants:
+        #   a + (-b) -> a - b,  (-a) + b -> b - a,  a - (-b) -> a + b
+        #   c - (~x) -> x + (c + 1),  c + (~x) -> (c - 1) - x,  (~x) + c -> (c - 1) - x
+        if op == "+" and isinstance(rhs, SymUnary) and rhs.op == "-":
+            return simplify_sym(SymBin("-", lhs, rhs.operand, expr.bits))
+        if op == "+" and isinstance(lhs, SymUnary) and lhs.op == "-":
+            return simplify_sym(SymBin("-", rhs, lhs.operand, expr.bits))
+        if op == "-" and isinstance(rhs, SymUnary) and rhs.op == "-":
+            return simplify_sym(SymBin("+", lhs, rhs.operand, expr.bits))
+
+        def _mk_add_const(base_e: SymExpr, c_raw: int) -> SymExpr:
+            c_m = c_raw & mask
+            if c_m == 0:
+                return base_e
+            if expr.bits >= 16 and c_m > (mask - 0x10000):
+                return simplify_sym(SymBin("-", base_e, SymConst((-c_m) & mask, expr.bits), expr.bits))
+            return simplify_sym(SymBin("+", base_e, SymConst(c_m, expr.bits), expr.bits))
+
+        if op == "-" and isinstance(lhs, SymConst) and isinstance(rhs, SymUnary) and rhs.op == "~":
+            return _mk_add_const(rhs.operand, lhs.val + 1)
+        if op == "+" and isinstance(lhs, SymConst) and isinstance(rhs, SymUnary) and rhs.op == "~":
+            return simplify_sym(SymBin("-", SymConst((lhs.val - 1) & mask, expr.bits), rhs.operand, expr.bits))
+        if op == "+" and isinstance(rhs, SymConst) and isinstance(lhs, SymUnary) and lhs.op == "~":
+            return simplify_sym(SymBin("-", SymConst((rhs.val - 1) & mask, expr.bits), lhs.operand, expr.bits))
+
+        # Associative constant folding (RHS constant):
+        if isinstance(rhs, SymConst) and isinstance(lhs, SymBin):
+            if isinstance(lhs.right, SymConst):
+                if op == "+" and lhs.op == "+":
+                    return _mk_add_const(lhs.left, lhs.right.val + rhs.val)
+                if op == "+" and lhs.op == "-":
+                    return _mk_add_const(lhs.left, rhs.val - lhs.right.val)
+                if op == "-" and lhs.op == "+":
+                    return _mk_add_const(lhs.left, lhs.right.val - rhs.val)
+                if op == "-" and lhs.op == "-":
+                    return simplify_sym(SymBin("-", lhs.left, SymConst((lhs.right.val + rhs.val) & mask, expr.bits), expr.bits))
+                if op == "^" and lhs.op == "^":
+                    return simplify_sym(SymBin("^", lhs.left, SymConst((lhs.right.val ^ rhs.val) & mask, expr.bits), expr.bits))
+            if isinstance(lhs.left, SymConst) and lhs.op == "-":
+                if op == "+":
+                    return simplify_sym(SymBin("-", SymConst((lhs.left.val + rhs.val) & mask, expr.bits), lhs.right, expr.bits))
+                if op == "-":
+                    return simplify_sym(SymBin("-", SymConst((lhs.left.val - rhs.val) & mask, expr.bits), lhs.right, expr.bits))
+
+        # Associative constant folding (LHS constant):
+        if isinstance(lhs, SymConst) and isinstance(rhs, SymBin):
+            if isinstance(rhs.right, SymConst):
+                if op == "+" and rhs.op == "+":
+                    return _mk_add_const(rhs.left, lhs.val + rhs.right.val)
+                if op == "+" and rhs.op == "-":
+                    return _mk_add_const(rhs.left, lhs.val - rhs.right.val)
+                if op == "-" and rhs.op == "+":
+                    return simplify_sym(SymBin("-", SymConst((lhs.val - rhs.right.val) & mask, expr.bits), rhs.left, expr.bits))
+                if op == "-" and rhs.op == "-":
+                    return simplify_sym(SymBin("-", SymConst((lhs.val + rhs.right.val) & mask, expr.bits), rhs.left, expr.bits))
+            if isinstance(rhs.left, SymConst) and rhs.op == "-":
+                if op == "+":
+                    return simplify_sym(SymBin("-", SymConst((lhs.val + rhs.left.val) & mask, expr.bits), rhs.right, expr.bits))
+                if op == "-":
+                    return _mk_add_const(rhs.right, lhs.val - rhs.left.val)
+
+        # Two's complement subtraction: (a + (~b)) + 1 -> (a - b)
+        if op == "+" and isinstance(rhs, SymConst) and (rhs.val & mask) == 1:
+            if isinstance(lhs, SymBin) and lhs.op == "+":
+                if isinstance(lhs.right, SymUnary) and lhs.right.op == "~":
+                    return simplify_sym(SymBin("-", lhs.left, lhs.right.operand, expr.bits))
+                if isinstance(lhs.left, SymUnary) and lhs.left.op == "~":
+                    return simplify_sym(SymBin("-", lhs.right, lhs.left.operand, expr.bits))
+
+        # De Morgan VNOR reduction: (~a) & (~b) -> ~(a | b)
+        if op == "&" and isinstance(lhs, SymUnary) and lhs.op == "~" and isinstance(rhs, SymUnary) and rhs.op == "~":
+            return simplify_sym(SymUnary("~", SymBin("|", lhs.operand, rhs.operand, expr.bits), expr.bits))
 
         # XOR synthesis reduction: ((a | b) & (~(a & b))) -> (a ^ b)
         if op == "&":
@@ -1722,9 +2331,231 @@ def simplify_sym(expr: SymExpr) -> SymExpr:
             ):
                 return SymBin("^", lhs.left, lhs.right, expr.bits)
 
+        # Dual XOR synthesis: ((~a & b) | (a & ~b)) -> (a ^ b)
+        if op == "|" and isinstance(lhs, SymBin) and lhs.op == "&" and isinstance(rhs, SymBin) and rhs.op == "&":
+            if (
+                isinstance(lhs.left, SymUnary) and lhs.left.op == "~"
+                and isinstance(rhs.right, SymUnary) and rhs.right.op == "~"
+                and lhs.left.operand == rhs.left and lhs.right == rhs.right.operand
+            ):
+                return SymBin("^", rhs.left, lhs.right, expr.bits)
+            if (
+                isinstance(lhs.right, SymUnary) and lhs.right.op == "~"
+                and isinstance(rhs.left, SymUnary) and rhs.left.op == "~"
+                and lhs.left == rhs.left.operand and lhs.right.operand == rhs.right
+            ):
+                return SymBin("^", lhs.left, rhs.right, expr.bits)
+
         return SymBin(op, lhs, rhs, expr.bits)
 
     return expr
+
+
+def z3_available() -> bool:
+    """Return True when the optional ``z3-solver`` package is importable."""
+    try:
+        import z3  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def sym_to_z3(
+    expr: SymExpr,
+    var_map: dict[str, Any] | None = None,
+    _memo: dict[int, Any] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Translate a ``SymExpr`` into a fixed-width ``z3.BitVecRef`` and variable map (DAG-memoized)."""
+    import z3
+
+    vmap = var_map if var_map is not None else {}
+    memo = _memo if _memo is not None else {}
+    eid = id(expr)
+    if eid in memo:
+        return (memo[eid], vmap)
+
+    w = max(1, int(expr.bits))
+
+    def _fit(bv: Any, target_w: int) -> Any:
+        cur_w = int(bv.size())
+        if cur_w == target_w:
+            return bv
+        if cur_w > target_w:
+            return z3.Extract(target_w - 1, 0, bv)
+        return z3.ZeroExt(target_w - cur_w, bv)
+
+    if isinstance(expr, SymConst):
+        res = z3.BitVecVal(expr.val & ((1 << w) - 1), w)
+        memo[eid] = res
+        return (res, vmap)
+
+    if isinstance(expr, SymVar):
+        key = f"{expr.name}:{w}"
+        if key not in vmap:
+            vmap[key] = z3.BitVec(expr.name, w)
+        memo[eid] = vmap[key]
+        return (vmap[key], vmap)
+
+    if isinstance(expr, SymMem):
+        addr_s = simplify_sym(expr.addr).render()
+        mem_name = f"Mem{w}[{addr_s}]"
+        key = f"{mem_name}:{w}"
+        if key not in vmap:
+            vmap[key] = z3.BitVec(mem_name, w)
+        memo[eid] = vmap[key]
+        return (vmap[key], vmap)
+
+    if isinstance(expr, SymSlice):
+        sub_bv, _ = sym_to_z3(expr.expr, vmap, memo)
+        hi = min(expr.hi, int(sub_bv.size()) - 1)
+        lo = max(0, min(expr.lo, hi))
+        res = _fit(z3.Extract(hi, lo, sub_bv), w)
+        memo[eid] = res
+        return (res, vmap)
+
+    if isinstance(expr, SymConcat):
+        hi_bv, _ = sym_to_z3(expr.hi_expr, vmap, memo)
+        lo_bv, _ = sym_to_z3(expr.lo_expr, vmap, memo)
+        res = _fit(z3.Concat(hi_bv, lo_bv), w)
+        memo[eid] = res
+        return (res, vmap)
+
+    if isinstance(expr, SymUnary):
+        sub_bv, _ = sym_to_z3(expr.operand, vmap, memo)
+        sub_bv = _fit(sub_bv, w)
+        if expr.op == "~":
+            res = ~sub_bv
+        elif expr.op == "-":
+            res = -sub_bv
+        else:
+            res = sub_bv
+        memo[eid] = res
+        return (res, vmap)
+
+    if isinstance(expr, SymBin):
+        l_bv, _ = sym_to_z3(expr.left, vmap, memo)
+        r_bv, _ = sym_to_z3(expr.right, vmap, memo)
+        l_bv = _fit(l_bv, w)
+        r_bv = _fit(r_bv, w)
+        sh_mask = 63 if w > 32 else 31
+        res = None
+        if expr.op == "+":
+            res = l_bv + r_bv
+        elif expr.op == "-":
+            res = l_bv - r_bv
+        elif expr.op == "*":
+            res = l_bv * r_bv
+        elif expr.op == "^":
+            res = l_bv ^ r_bv
+        elif expr.op == "&":
+            res = l_bv & r_bv
+        elif expr.op == "|":
+            res = l_bv | r_bv
+        elif expr.op == "<<":
+            res = l_bv << (r_bv & z3.BitVecVal(sh_mask, w))
+        elif expr.op == ">>":
+            res = z3.LShR(l_bv, r_bv & z3.BitVecVal(sh_mask, w))
+        if res is not None:
+            memo[eid] = res
+            return (res, vmap)
+
+    fallback_name = expr.render()
+    key = f"{fallback_name}:{w}"
+    if key not in vmap:
+        vmap[key] = z3.BitVec(fallback_name, w)
+    memo[eid] = vmap[key]
+    return (vmap[key], vmap)
+
+
+def simplify_with_z3(expr: SymExpr) -> str:
+    """Simplify ``expr`` via algebraic rules first, then ``z3.simplify`` when available."""
+    alg = simplify_sym(expr)
+    dag_nodes, dag_depth = _sym_dag_size(alg, limit=256)
+    if dag_nodes > 200 or dag_depth > 20 or not z3_available():
+        return alg.render()
+    try:
+        import z3
+        bv, _ = sym_to_z3(alg)
+        simp = z3.simplify(bv)
+        s_txt = str(simp).replace("\n", " ")
+        s_txt = re.sub(r"\s+", " ", s_txt).strip()
+        # Keep `alg.render()` when shorter/cleaner than prefix-heavy SMT syntax
+        alg_txt = alg.render()
+        return s_txt if len(s_txt) < len(alg_txt) else alg_txt
+    except Exception:
+        return alg.render()
+
+
+def solve_sym_condition(
+    cond_expr: SymExpr,
+    *,
+    max_dag_nodes: int = 256,
+    max_dag_depth: int = 24,
+    max_tree_nodes: int = 2048,
+) -> dict[str, Any]:
+    """Solve for concrete bitvector assignments satisfying ``cond_expr != 0`` and ``cond_expr == 0``.
+
+    Enforces an upfront DAG/tree complexity circuit-breaker BEFORE simplifying or invoking Z3 so
+    shared diamond expressions or multi-round crypto barriers never stall the solver.
+    """
+    pre_nodes, pre_depth = _sym_dag_size(cond_expr, limit=max_dag_nodes + 1)
+    pre_tree = _sym_tree_size(cond_expr, limit=max_tree_nodes + 1)
+    if pre_nodes > max_dag_nodes or pre_depth > max_dag_depth or pre_tree > max_tree_nodes:
+        return {
+            "solver_available": False,
+            "crypto_barrier": True,
+            "reason": f"dag_complexity_exceeded(nodes={pre_nodes},depth={pre_depth},tree={pre_tree})",
+            "condition": cond_expr.render(),
+        }
+    alg = simplify_sym(cond_expr)
+    dag_nodes, dag_depth = _sym_dag_size(alg, limit=max_dag_nodes + 1)
+    tree_nodes = _sym_tree_size(alg, limit=max_tree_nodes + 1)
+    if dag_nodes > max_dag_nodes or dag_depth > max_dag_depth or tree_nodes > max_tree_nodes:
+        return {
+            "solver_available": False,
+            "crypto_barrier": True,
+            "reason": f"dag_complexity_exceeded(nodes={dag_nodes},depth={dag_depth},tree={tree_nodes})",
+            "condition": alg.render(),
+        }
+    if not z3_available():
+        return {
+            "solver_available": False,
+            "condition": alg.render(),
+        }
+    try:
+        import z3
+        bv, vmap = sym_to_z3(alg)
+        w = int(bv.size())
+        zero = z3.BitVecVal(0, w)
+
+        out: dict[str, Any] = {
+            "solver_available": True,
+            "condition": alg.render(),
+        }
+        for label, constraint in (("nonzero_branch", bv != zero), ("zero_branch", bv == zero)):
+            s = z3.Solver()
+            s.set("timeout", 1500)
+            s.add(constraint)
+            chk = s.check()
+            if chk == z3.sat:
+                mdl = s.model()
+                assigns: dict[str, str] = {}
+                for _k, sym_v in sorted(vmap.items()):
+                    val_ref = mdl.eval(sym_v, model_completion=True)
+                    try:
+                        assigns[str(sym_v)] = f"0x{int(val_ref.as_long()):X}"
+                    except Exception:
+                        assigns[str(sym_v)] = str(val_ref)
+                out[label] = {"satisfiable": True, "example_inputs": assigns}
+            else:
+                out[label] = {"satisfiable": False, "status": str(chk)}
+        return out
+    except Exception as exc:
+        return {
+            "solver_available": False,
+            "condition": alg.render(),
+            "error": str(exc),
+        }
 
 
 _SUBREG_SLICES: dict[str, tuple[int, int]] = {
@@ -1752,6 +2583,8 @@ def _read_sym_reg(sym_ast: dict[str, SymExpr], reg_tok: str, full_bits: int = 32
     if t in _SUBREG_SLICES:
         hi, lo = _SUBREG_SLICES[t]
         return simplify_sym(SymSlice(base_expr, hi, lo))
+    if full_bits == 64 and t in _X64_ZEROEXT_32_REGS:
+        return simplify_sym(SymSlice(base_expr, 31, 0))
     return base_expr
 
 
@@ -1775,6 +2608,10 @@ def _write_sym_reg(sym_ast: dict[str, SymExpr], reg_tok: str, new_val: SymExpr, 
             lower = simplify_sym(SymSlice(old_full, lo - 1, 0))
             mid_lo = simplify_sym(SymConcat(part, lower, hi + 1))
             sym_ast[rf] = simplify_sym(SymConcat(upper, mid_lo, full_bits))
+    elif full_bits == 64 and t in _X64_ZEROEXT_32_REGS:
+        # On x64, writing a 32-bit GP register zero-extends into the upper 32 bits!
+        low32 = val_simp if val_simp.bits == 32 else simplify_sym(SymSlice(val_simp, 31, 0))
+        sym_ast[rf] = simplify_sym(SymConcat(SymConst(0, 32), low32, 64))
     else:
         sym_ast[rf] = val_simp
 
@@ -1825,14 +2662,84 @@ def lift_handler(
     return lift_handler_blocks(blocks, sample=sample, start_rva=rva)
 
 
+def split_merged_handler(
+    insns: list[core.Insn],
+    sample: core.Sample | None = None,
+) -> list[dict[str, Any]]:
+    """Segment a VMP 3.7+/3.8+ merged handler chain at bookkeeping commit boundaries
+    (writes to ``[esp/rsp + slot]`` or ``[vsp]`` / ``pop [vsp]``) into ordered micro-ops."""
+    if len(insns) < 5:
+        return []
+
+    commit_indices: list[int] = []
+    n = len(insns)
+    i = 0
+    while i < n:
+        ins = insns[i]
+        mn = ins.mnemonic.lower()
+        ops = [p.strip() for p in ins.op_str.split(",") if p.strip()]
+        if mn == "mov" and len(ops) == 2 and "[" in ops[0]:
+            # If immediately followed by `pushf*; pop [vsp]` (flags commit pair), group them together!
+            if (
+                i + 2 < n
+                and insns[i + 1].mnemonic.lower() in ("pushf", "pushfd", "pushfq")
+                and insns[i + 2].mnemonic.lower() == "pop"
+                and "[" in insns[i + 2].op_str
+            ):
+                commit_indices.append(i + 2)
+                i += 3
+                continue
+            # Also group `add/sub vsp, 4` immediately following a `[esp + slot]` store
+            if (
+                i + 1 < n
+                and insns[i + 1].mnemonic.lower() in ("add", "sub", "lea")
+                and "[" not in insns[i + 1].op_str.split(",")[0]
+                and ("esp" in ops[0].lower() or "rsp" in ops[0].lower())
+            ):
+                commit_indices.append(i + 1)
+                i += 2
+                continue
+            commit_indices.append(i)
+        elif mn == "pop" and len(ops) == 1 and "[" in ops[0]:
+            commit_indices.append(i)
+        i += 1
+
+    if len(commit_indices) < 2:
+        return []
+
+    sub_ops: list[dict[str, Any]] = []
+    seg_start = 0
+    for c_idx in commit_indices:
+        seg = insns[seg_start : c_idx + 1]
+        seg_start = c_idx + 1
+        if not seg:
+            continue
+        sub_lift = lift_handler_blocks(
+            seg,
+            sample=sample,
+            start_rva=seg[0].rva,
+            _detect_merged=False,
+        )
+        if sub_lift.archetype not in ("VM_GENERIC_HANDLER", "VM_ENTER", "VM_EXIT", "VSTACK_CHECK"):
+            sub_ops.append({
+                "index": len(sub_ops),
+                "start_rva": f"0x{seg[0].rva:X}",
+                "archetype": sub_lift.archetype,
+                "formula": sub_lift.formula,
+            })
+
+    return sub_ops if len(sub_ops) >= 2 else []
+
+
 def lift_handler_blocks(
     blocks_or_insns: list[core.Block] | list[core.Insn] | core.Block,
     sample: core.Sample | None = None,
     start_rva: int = 0,
+    _detect_merged: bool = True,
 ) -> HandlerLiftResult:
     """Symbolically execute and classify a handler from its basic blocks or instructions."""
     arch = sample.arch if sample is not None else core.Arch.X86
-    liveness = chain_liveness(blocks_or_insns)
+    liveness = chain_liveness(blocks_or_insns, arch=arch)
     insns = list(liveness.surviving_insns)
     all_insns = [t.insn for t in liveness.tagged_insns]
     if not start_rva and all_insns:
@@ -1845,7 +2752,7 @@ def lift_handler_blocks(
     else:
         chain_rvas = (start_rva,)
 
-    cryptor = extract_addr_chain(blocks_or_insns)
+    cryptor = extract_addr_chain(blocks_or_insns, arch=arch)
     full_bits = 64 if arch == core.Arch.X64 else 32
 
     # Symbolic execution AST state (O4)
@@ -2268,6 +3175,15 @@ def lift_handler_blocks(
         confidence = "MEDIUM"
         formula = f"{last_dst} = Mem{w_bits}[{last_addr}]"
 
+    if _detect_merged and archetype not in ("VM_ENTER", "VM_EXIT", "VSTACK_CHECK", "VCRC32"):
+        merged_ops = split_merged_handler(insns, sample=sample)
+        if len(merged_ops) >= 2:
+            metadata["is_merged_handler"] = True
+            metadata["merged_ops"] = merged_ops
+            if archetype == "VM_GENERIC_HANDLER":
+                archetype = merged_ops[0]["archetype"]
+                formula = " ; ".join(f"{op['archetype']}: {op['formula']}" for op in merged_ops)
+
     return HandlerLiftResult(
         rva=start_rva,
         archetype=archetype,
@@ -2396,7 +3312,11 @@ def _conc_eval_addr(
         return None
     idx_val = 0
     if m.group(2):
-        iv, _ = _conc_read_reg(regs, m.group(2), arch)
+        idx_tok = m.group(2).lower()
+        if idx_tok in ("riz", "eiz"):
+            iv: int | None = 0
+        else:
+            iv, _ = _conc_read_reg(regs, idx_tok, arch)
         if iv is None:
             return None
         scale = int(m.group(3)) if m.group(3) else 1
@@ -2410,6 +3330,33 @@ def _conc_eval_addr(
     return (b_val + idx_val + disp) & full_mask
 
 
+def pick_static_stack_base(
+    eff_base: int,
+    size_of_image: int,
+    arch: core.Arch = core.Arch.X86,
+) -> tuple[int, tuple[int, int]]:
+    """Choose a static virtual stack pointer ``sp0`` and ``(lo, hi)`` interval that
+    never overlaps the PE image mapping ``[eff_base, eff_base + size_of_image)``."""
+    img_lo = int(eff_base)
+    img_hi = img_lo + max(int(size_of_image or 0), 0x1000)
+
+    def _overlaps(lo: int, hi: int) -> bool:
+        return img_lo < hi and lo < img_hi
+
+    if not _overlaps(0x60000, 0x180000):
+        return (0x100000, (0x60000, 0x180000))
+
+    candidates = (
+        [(0x7FFF00100000, (0x7FFF00060000, 0x7FFF00180000)), (0x6FFF00100000, (0x6FFF00060000, 0x6FFF00180000))]
+        if arch is core.Arch.X64
+        else [(0x70100000, (0x70060000, 0x70180000)), (0x50100000, (0x50060000, 0x50180000))]
+    )
+    for sp0, rng in candidates:
+        if not _overlaps(rng[0], rng[1]):
+            return (sp0, rng)
+    return (0x100000, (0x60000, 0x180000))
+
+
 def analyze_vm_entry(
     image: core.MemoryImage,
     sample: core.Sample,
@@ -2417,13 +3364,14 @@ def analyze_vm_entry(
     pushed_key: int | None = None,
     arch_override: core.Arch | None = None,
     transfer: str = "call",
+    profile: Any = None,
 ) -> dict[str, Any]:
     """Analyze a VMProtect ``VM_ENTER -> init_command_`` chain (``intel.cc:28688-28758``).
 
     Recovers ``registr_order``, ``pcode_reg`` (VIP), ``vsp_reg`` (VSP), ``crypt_reg``,
     ``jmp_reg``, ``scratch_frame_bytes``, ``opcode_entry_va``, ``vm_architecture``
-    (``vtAdvanced`` vs ``vtClassic``), ``backward_direction``, and — when ``pushed_key``
-    is supplied — concretely decrypts ``initial_vip_rva`` and ``first_handler_rva``.
+    (``vtAdvanced`` vs ``vtClassic`` vs ``vtTableRel``), ``backward_direction``, and — when
+    ``pushed_key`` is supplied — concretely decrypts ``initial_vip_rva`` and ``first_handler_rva``.
     """
     t_arch = arch_override if arch_override is not None else sample.arch
     word_size = 8 if t_arch == core.Arch.X64 else 4
@@ -2431,15 +3379,21 @@ def analyze_vm_entry(
     full_mask = (1 << full_bits) - 1
     eff_base = core.effective_image_base(image, sample)
 
+    allow_lea_vsp = True if profile is None else bool(getattr(profile, "support_lea_vsp_frame", True))
+    allow_table_rel = True if profile is None else bool(getattr(profile, "support_table_rel_dispatch", True))
+    allow_movabs = True if profile is None else bool(getattr(profile, "support_movabs_delta", True))
+    allow_rolling = True if profile is None else bool(getattr(profile, "uses_rolling_cryptor", True))
+
     blocks = trace_stub_blocks(
         image,
         sample,
         vm_enter_rva,
-        max_hops=16,
+        max_hops=32,
         arch_override=t_arch,
         follow_check_stack=True,
+        profile=profile,
     )
-    liv = chain_liveness(blocks)
+    liv = chain_liveness(blocks, arch=t_arch)
     insns = list(liv.surviving_insns)
 
     registr_order: list[str] = []
@@ -2481,6 +3435,9 @@ def analyze_vm_entry(
                 continue
             elif mn == "jmp":
                 continue
+            elif pcode_reg is None and vsp_reg is None and mn not in ("sub", "ret", "retn", "call"):
+                # VMP 3.5+ x64 interleaves junk (`movzx`/`cmov`/`btr`/`sbb`/`ror`) between register pushes
+                pass
             else:
                 collecting_pushes = False
 
@@ -2489,25 +3446,39 @@ def analyze_vm_entry(
             rf = core._root_fam(ops[0].lower())
             if rf and rf != "esp":
                 pcode_reg = rf
+                collecting_pushes = False
 
-        # Detect `mov vsp_reg, esp/rsp`
-        if vsp_reg is None and mn == "mov" and len(ops) == 2 and core._root_fam(ops[1].lower()) == "esp":
-            rf = core._root_fam(ops[0].lower())
-            if rf and rf != "esp":
-                vsp_reg = rf
+        # Detect `mov vsp_reg, esp/rsp` OR VMP 3.9–3.11+ `lea vsp_reg, [esp - k]` (gated by `profile.support_lea_vsp_frame`)
+        if vsp_reg is None and len(ops) == 2:
+            if mn == "mov" and core._root_fam(ops[1].lower()) == "esp":
+                rf = core._root_fam(ops[0].lower())
+                if rf and rf != "esp":
+                    vsp_reg = rf
+                    collecting_pushes = False
+            elif mn == "lea" and allow_lea_vsp:
+                m_vsp = _MEM_BASE_DISP_RE.search(ops[1])
+                if m_vsp and core._root_fam(m_vsp.group(1).lower()) == "esp":
+                    disp_v = _parse_int_tok(m_vsp.group(3) or "0") or 0
+                    if disp_v <= 0x20:
+                        rf = core._root_fam(ops[0].lower())
+                        if rf and rf != "esp":
+                            vsp_reg = rf
+                            collecting_pushes = False
 
-        # Detect scratch frame allocation `sub esp, 0xC0/0x140` or `lea esp, [esp - 0xC0]`
+        # Detect scratch frame allocation `sub esp, 0xC0/0x140`, `lea esp, [esp - 0xC0]`, or VMP 3.8+ `lea tmp, [vsp - 0xC0/0x200]`
         if scratch_frame_bytes is None:
             if mn == "sub" and len(ops) == 2 and core._root_fam(ops[0].lower()) == "esp":
                 imm = _parse_int_tok(ops[1])
                 if imm is not None and imm >= 0x40:
                     scratch_frame_bytes = imm
-            elif mn == "lea" and len(ops) == 2 and core._root_fam(ops[0].lower()) == "esp":
+            elif mn == "lea" and len(ops) == 2:
                 m_sp = _MEM_BASE_DISP_RE.search(ops[1])
-                if m_sp and core._root_fam(m_sp.group(1).lower()) == "esp" and m_sp.group(2) == "-" and m_sp.group(3):
-                    imm = _parse_int_tok(m_sp.group(3))
-                    if imm is not None and imm >= 0x40:
-                        scratch_frame_bytes = imm
+                if m_sp and m_sp.group(2) == "-" and m_sp.group(3):
+                    b_rf = core._root_fam(m_sp.group(1).lower())
+                    if b_rf in ("esp", vsp_reg):
+                        imm = _parse_int_tok(m_sp.group(3))
+                        if imm is not None and imm >= 0x40:
+                            scratch_frame_bytes = imm
 
         # Detect `mov crypt_reg, pcode_reg` in `init_command_`
         if pcode_reg is not None and crypt_reg is None and mn == "mov" and len(ops) == 2:
@@ -2554,8 +3525,8 @@ def analyze_vm_entry(
                     if imm in (1, 2, 4, 8):
                         backward_direction = (m_l.group(2) == "-")
 
-        # Detect rolling key update (`xor/add/sub crypt_reg, ...` or `[rsp]` idiom)
-        if crypt_reg is not None:
+        # Detect rolling key update (`xor/add/sub crypt_reg, ...` or `[rsp]` idiom, gated by `profile.uses_rolling_cryptor`)
+        if allow_rolling and crypt_reg is not None:
             if mn in ("xor", "add", "sub") and len(ops) == 2 and core._root_fam(ops[0].lower()) == crypt_reg:
                 s_rf = core._root_fam(ops[1].lower())
                 if s_rf and s_rf not in (pcode_reg, "esp"):
@@ -2564,10 +3535,14 @@ def analyze_vm_entry(
                 if idx + 2 < len(insns) and insns[idx + 2].mnemonic.lower() == "pop":
                     has_rolling_key_update = True
 
-        # Detect M2 dispatch style at end
-        if mn == "jmp" and "[" in op_low and ("*4" in op_low.replace(" ", "") or "*8" in op_low.replace(" ", "")):
+        # Detect M2 dispatch style: `vtTableRel` (gated by `profile.support_table_rel_dispatch`), `vtClassic`, `vtAdvanced`
+        if allow_table_rel and mn == "movsxd" and len(ops) == 2 and "[" in ops[1] and "*4" in ops[1].replace(" ", ""):
+            vm_architecture = "vtTableRel"
+        elif allow_table_rel and mn == "add" and len(ops) == 2 and "[" in ops[1] and "*4" in ops[1].replace(" ", ""):
+            vm_architecture = "vtTableRel"
+        elif mn == "jmp" and "[" in op_low and ("*4" in op_low.replace(" ", "") or "*8" in op_low.replace(" ", "")):
             vm_architecture = "vtClassic"
-        elif jmp_reg is not None and (
+        elif vm_architecture == "undetermined" and jmp_reg is not None and (
             (mn == "jmp" and core._root_fam(op_low) == jmp_reg)
             or (mn == "push" and core._root_fam(op_low) == jmp_reg)
         ):
@@ -2581,7 +3556,7 @@ def analyze_vm_entry(
     first_handler_rva: int | None = None
 
     if pushed_key is not None and insns:
-        sp0 = 0x100000
+        sp0, (stk_lo, stk_hi) = pick_static_stack_base(eff_base, sample.size_of_image, t_arch)
         regs_c: dict[str, int | None] = {"esp": sp0}
         mem_c: dict[int, int | None] = {}
         # x86/x64 `push imm32` sign-extends 32-bit immediate to 64 bits on x64!
@@ -2598,6 +3573,22 @@ def analyze_vm_entry(
         for ins in insns:
             mn = ins.mnemonic.lower()
             ops = [p.strip() for p in ins.op_str.split(",") if p.strip()]
+            # Capture `initial_vip_rva` right before the first bytecode fetch `[pcode_reg]`
+            # (handles VMP 3.8–3.11+ `lea vsp, [esp-4]; add esi, eax; movzx ecx, byte ptr [esi]`).
+            if (
+                initial_vip_rva is None
+                and pcode_reg
+                and (
+                    (mn in ("mov", "movzx", "movsx", "movsxd") and len(ops) == 2 and "[" in ops[1] and pcode_reg in [core._root_fam(t) for t in re.findall(r"[a-z0-9]+", ops[1].lower())])
+                    or mn in ("lodsb", "lodsw", "lodsd", "lodsq")
+                )
+            ):
+                pv0 = regs_c.get(pcode_reg)
+                if isinstance(pv0, int):
+                    if eff_base <= pv0 < eff_base + sample.size_of_image:
+                        initial_vip_rva = pv0 - eff_base
+                    elif sample.image_base <= pv0 < sample.image_base + sample.size_of_image:
+                        initial_vip_rva = pv0 - sample.image_base
             if mn in ("jmp", "ljmp"):
                 if ops and not ops[0].startswith("0x") and "[" not in ops[0]:
                     next_va, _ = _conc_read_reg(regs_c, ops[0], t_arch)
@@ -2626,6 +3617,12 @@ def analyze_vm_entry(
                     sp_v = (sp_v - word_size) & full_mask
                     regs_c["esp"] = sp_v
                     mem_c[sp_v] = v
+            elif mn == "call":
+                sp_v = regs_c.get("esp")
+                if isinstance(sp_v, int):
+                    sp_v = (sp_v - word_size) & full_mask
+                    regs_c["esp"] = sp_v
+                    mem_c[sp_v] = (eff_base + ins.rva + ins.size) & full_mask
             elif mn in ("pushf", "pushfd", "pushfq"):
                 sp_v = regs_c.get("esp")
                 if isinstance(sp_v, int):
@@ -2643,14 +3640,14 @@ def analyze_vm_entry(
                 sp_v = regs_c.get("esp")
                 if isinstance(sp_v, int):
                     regs_c["esp"] = (sp_v + word_size) & full_mask
-            elif mn in ("mov", "movzx", "movsx", "movsxd") and len(ops) == 2:
+            elif (mn in ("mov", "movzx", "movsx", "movsxd") or (mn == "movabs" and allow_movabs)) and len(ops) == 2:
                 dst, src = ops[0], ops[1]
                 if "[" in src:
                     addr = _conc_eval_addr(src, regs_c, ins.rva, ins.size, eff_base, t_arch)
                     w = 1 if "byte" in src.lower() else (2 if "word" in src.lower() and "dword" not in src.lower() and "qword" not in src.lower() else (8 if "qword" in src.lower() else 4))
                     val: int | None = None
                     if isinstance(addr, int):
-                        if 0xC0000 <= addr <= 0x120000:
+                        if stk_lo <= addr <= stk_hi:
                             raw_slot = mem_c.get(addr)
                             if isinstance(raw_slot, int):
                                 val = raw_slot & ((1 << (w * 8)) - 1)
@@ -2672,7 +3669,7 @@ def analyze_vm_entry(
                     sv, _ = _conc_read_reg(regs_c, src, t_arch)
                     if sv is None and "[" not in src:
                         sv = _parse_int_tok(src)
-                    if isinstance(addr, int) and 0xC0000 <= addr <= 0x120000:
+                    if isinstance(addr, int) and stk_lo <= addr <= stk_hi:
                         mem_c[addr] = sv
                 else:
                     sv, s_bits = _conc_read_reg(regs_c, src, t_arch)
@@ -2693,7 +3690,7 @@ def analyze_vm_entry(
                     rv, r_bits = _conc_read_reg(regs_c, ops[1], t_arch)
                     if rv is None:
                         rv = _parse_int_tok(ops[1])
-                    if isinstance(addr, int) and 0xC0000 <= addr <= 0x120000 and isinstance(mem_c.get(addr), int) and isinstance(rv, int):
+                    if isinstance(addr, int) and stk_lo <= addr <= stk_hi and isinstance(mem_c.get(addr), int) and isinstance(rv, int):
                         cur_m = int(mem_c[addr])  # type: ignore[arg-type]
                         w_m = 32 if "dword" in ops[0].lower() else full_bits
                         m_mask = (1 << w_m) - 1
@@ -2707,9 +3704,28 @@ def analyze_vm_entry(
                         mem_c[addr] = (cur_m & ~m_mask) | sub_m
                 else:
                     lv, l_bits = _conc_read_reg(regs_c, ops[0], t_arch)
-                    rv, _ = _conc_read_reg(regs_c, ops[1], t_arch)
-                    if rv is None:
-                        rv = _parse_int_tok(ops[1])
+                    if "[" in ops[1] and allow_table_rel:
+                        # Support VMP 3.8–3.11+ x86 `add edx, dword ptr [edx + ecx*4]` (vtTableRel!)
+                        r_addr = _conc_eval_addr(ops[1], regs_c, ins.rva, ins.size, eff_base, t_arch)
+                        w_r = 1 if "byte" in ops[1].lower() else (2 if "word" in ops[1].lower() and "dword" not in ops[1].lower() and "qword" not in ops[1].lower() else (8 if "qword" in ops[1].lower() else 4))
+                        rv = None
+                        if isinstance(r_addr, int):
+                            if stk_lo <= r_addr <= stk_hi:
+                                raw_sl = mem_c.get(r_addr)
+                                if isinstance(raw_sl, int):
+                                    rv = raw_sl & ((1 << (w_r * 8)) - 1)
+                            elif eff_base <= r_addr < eff_base + sample.size_of_image:
+                                raw_b = image.read(r_addr - eff_base, w_r)
+                                if raw_b and len(raw_b) == w_r:
+                                    rv = int.from_bytes(raw_b, "little")
+                            elif sample.image_base <= r_addr < sample.image_base + sample.size_of_image:
+                                raw_b = image.read(r_addr - sample.image_base, w_r)
+                                if raw_b and len(raw_b) == w_r:
+                                    rv = int.from_bytes(raw_b, "little")
+                    else:
+                        rv, _ = _conc_read_reg(regs_c, ops[1], t_arch)
+                        if rv is None:
+                            rv = _parse_int_tok(ops[1])
                     if isinstance(lv, int) and isinstance(rv, int):
                         b_mask = (1 << l_bits) - 1
                         if mn == "add":
@@ -2827,6 +3843,7 @@ def scan_vm_mechanisms(
 
     vt_classic_sites: list[dict[str, Any]] = []
     vt_advanced_sites: list[dict[str, Any]] = []
+    vt_table_rel_sites: list[dict[str, Any]] = []
     backward_vip_sites: list[str] = []
     forward_vip_sites: list[str] = []
     check_stack_sites: list[dict[str, Any]] = []
@@ -2841,8 +3858,7 @@ def scan_vm_mechanisms(
     target_sections = sample.vmp_sections if sample.vmp_sections else sample.sections
 
     for sec in target_sections:
-        span = max(sec.virtual_size, sec.raw_size)
-        data = image.read(sec.rva, span)
+        data = core.section_bytes(image, sec)
         if not data:
             continue
 
@@ -2852,6 +3868,7 @@ def scan_vm_mechanisms(
         n = len(data)
 
         # Scan for `FC F3 A4` / `FC F3 A5` (`cld; rep movsb/movsd`) -> `check_stack` anchor (M6, intel.cc:28782)
+        sec_m6_before = len(check_stack_sites)
         for rep_pat in (b"\xfc\xf3\xa4", b"\xfc\xf3\xa5", b"\xfc\xf3\x48\xa5"):
             pos = 0
             while True:
@@ -2872,6 +3889,29 @@ def scan_vm_mechanisms(
                             "cmp_operands": cmp_ops[-1] if cmp_ops else "",
                         })
 
+        # Fallback for split-block M6 (`cld` -> `jmp` -> `rep movsb/movsd/movsq` in VMP 3.5–3.11)
+        if len(check_stack_sites) == sec_m6_before and sec.name_is_anomalous:
+            for rep_pat in (b"\xf3\xa4", b"\xf3\xa5", b"\xf3\x48\xa5"):
+                pos = 0
+                while len(check_stack_sites) < 25:
+                    idx = data.find(rep_pat, pos)
+                    if idx < 0:
+                        break
+                    pos = idx + len(rep_pat)
+                    rva = sec.rva + idx
+                    back = min(20, idx)
+                    win = list(md.disasm(data[idx - back : min(n, idx + len(rep_pat) + 6)], rva - back))
+                    if any("movs" in w.mnemonic.lower() for w in win) and any(
+                        w.mnemonic.lower() in ("mov", "lea", "sub", "cld")
+                        and any(r in w.op_str.lower() for r in ("esp", "rsp", "edi", "rdi", "ecx", "rcx"))
+                        for w in win
+                    ):
+                        check_stack_sites.append({
+                            "rva": f"0x{rva:X}",
+                            "section": sec.name,
+                            "cmp_operands": "split_block_rep_movs",
+                        })
+
         # Scan for WOW64 Heaven's Gate `EA <off32> 33 00` (`ljmp 0x33:off32`) (M9)
         pos = 0
         while pos <= n - 7:
@@ -2889,11 +3929,21 @@ def scan_vm_mechanisms(
                 else:
                     target_rva64 = -1
                 if 0 < target_rva64 < sample.size_of_image:
-                    code64 = image.read(target_rva64, 48) or b""
+                    code64 = image.read(target_rva64, 96) or b""
+                    decoded64 = list(md64.disasm(code64, target_va64))
                     ins64 = [
                         f"0x{x.address:X}: {x.mnemonic} {x.op_str}".strip()
-                        for x in list(md64.disasm(code64, target_va64))[:10]
+                        for x in decoded64[:12]
                     ]
+                    for x64 in decoded64:
+                        if x64.mnemonic.lower() == "syscall" and len(syscall_sites) < 30:
+                            sc_rva64 = target_rva64 + (x64.address - target_va64)
+                            syscall_sites.append({
+                                "rva": f"0x{sc_rva64:X}",
+                                "type": "syscall_wow64_0x33",
+                                "section": sec.name,
+                                "via_heavens_gate": f"0x{gate_rva:X}",
+                            })
                     if len(heavens_gate_sites) < 20:
                         heavens_gate_sites.append({
                             "gate_rva": f"0x{gate_rva:X}",
@@ -2942,6 +3992,27 @@ def scan_vm_mechanisms(
                     "section": sec.name,
                 })
 
+        # Scan for IEEE-802.3 `VCRC32` polynomial (`0xEDB88320`, M8 integrity loop inside VM handlers)
+        pos = 0
+        while len(crc32_sites) < 15:
+            idx = data.find(b"\x20\x83\xb8\xed", pos)
+            if idx < 0:
+                break
+            pos = idx + 4
+            back = min(8, idx)
+            win_crc = list(md.disasm(data[idx - back : min(n, idx + 8)], sec.rva + idx - back))
+            hit_crc = next(
+                (w for w in win_crc if w.mnemonic.lower() == "xor" and "edb88320" in w.op_str.lower()),
+                None,
+            )
+            if hit_crc is not None:
+                crc32_sites.append({
+                    "rva": f"0x{hit_crc.address:X}",
+                    "section": sec.name,
+                    "polynomial": "0xEDB88320",
+                    "insn": f"{hit_crc.mnemonic} {hit_crc.op_str}",
+                })
+
     # 2. Multi-VM `VM_ENTER` hub discovery & `init_command_` analysis (O1)
     vm_enters = ctx.vm_enters if ctx is not None else core.discover_vm_enters(image, sample)
     vm_instances: list[dict[str, Any]] = []
@@ -2979,7 +4050,14 @@ def scan_vm_mechanisms(
             "crypt_reg": entry_info.get("crypt_reg"),
             "jmp_reg": entry_info.get("jmp_reg"),
         })
-        if entry_info.get("vm_architecture") == "vtAdvanced" and len(vt_advanced_sites) < 25:
+        if entry_info.get("vm_architecture") == "vtTableRel" and len(vt_table_rel_sites) < 25:
+            vt_table_rel_sites.append({
+                "rva": f"0x{inst.enter_rva:X}",
+                "jmp_reg": entry_info.get("jmp_reg"),
+                "table_rva": entry_info.get("opcode_entry_rva"),
+                "dispatch_insn": f"vtTableRel -> {entry_info.get('jmp_reg')}",
+            })
+        elif entry_info.get("vm_architecture") == "vtAdvanced" and len(vt_advanced_sites) < 25:
             vt_advanced_sites.append({
                 "rva": f"0x{inst.enter_rva:X}",
                 "jmp_reg": entry_info.get("jmp_reg"),
@@ -3092,7 +4170,11 @@ def scan_vm_mechanisms(
             })
 
     # Determine dominant VM architecture
-    if vt_advanced_sites and not vt_classic_sites:
+    if vt_table_rel_sites and not vt_classic_sites and not vt_advanced_sites:
+        dominant_vm_type = "vtTableRel"
+    elif vt_table_rel_sites and (vt_advanced_sites or vt_classic_sites):
+        dominant_vm_type = "vtTableRel" if len(vt_table_rel_sites) >= len(vt_advanced_sites) else "hybrid_vtTableRel"
+    elif vt_advanced_sites and not vt_classic_sites:
         dominant_vm_type = "vtAdvanced"
     elif vt_classic_sites and not vt_advanced_sites:
         dominant_vm_type = "vtClassic"
@@ -3103,7 +4185,7 @@ def scan_vm_mechanisms(
 
     page_stats = core.section_page_stats(image, sample)
 
-    return {
+    mech_out: dict[str, Any] = {
         "sample": str(sample.path),
         "arch": sample.arch.value,
         "image_base": f"0x{sample.image_base:X}",
@@ -3112,8 +4194,10 @@ def scan_vm_mechanisms(
             "dominant_type": dominant_vm_type,
             "vtClassic_count": len(vt_classic_sites),
             "vtAdvanced_count": len(vt_advanced_sites),
+            "vtTableRel_count": len(vt_table_rel_sites),
             "vtClassic_samples": vt_classic_sites[:8],
             "vtAdvanced_samples": vt_advanced_sites[:8],
+            "vtTableRel_samples": vt_table_rel_sites[:8],
         },
         "M3_bytecode_direction": {
             "backward_pre_decrement_count": len(backward_vip_sites),
@@ -3151,6 +4235,11 @@ def scan_vm_mechanisms(
         },
         "M10_page_materialisation": page_stats,
     }
+    from . import profiles as _profiles
+    prof, prof_ev = _profiles.classify_vmp_version(sample, image=image, mechanisms=mech_out)
+    mech_out["vmp_profile"] = prof.to_dict()
+    mech_out["vmp_profile_evidence"] = prof_ev
+    return mech_out
 
 
 # ---------------------------------------------------------------------------
@@ -3260,11 +4349,22 @@ def summarise(
             h_arch = core.Arch.X64 if vmi.get("arch") == "x64" else core.Arch.X86
             h_blks = trace_stub_blocks(image, sample, h_rva, max_hops=12, arch_override=h_arch, follow_check_stack=True)
             if h_blks:
-                liv = chain_liveness(h_blks)
+                liv = chain_liveness(h_blks, arch=h_arch)
                 total_insns_all += liv.total_insns
                 live_insns_all += liv.live_insns
                 dead_insns_all += liv.dead_insns
-                lift = lift_handler_blocks(h_blks, sample=sample, start_rva=h_rva)
+                h_sample = sample
+                if h_arch != sample.arch:
+                    h_sample = core.SampleIdentity(
+                        path=sample.path,
+                        sha256=sample.sha256,
+                        size=sample.size,
+                        base=sample.base,
+                        sections=sample.sections,
+                        arch=h_arch,
+                        headers_size=sample.headers_size,
+                    )
+                lift = lift_handler_blocks(h_blks, sample=h_sample, start_rva=h_rva)
                 archetype_counts[lift.archetype] += 1
                 if lift.archetype != "VM_GENERIC_HANDLER" and len(lifted_samples) < 20:
                     lifted_samples.append({
@@ -3282,7 +4382,7 @@ def summarise(
                 ch_blocks.append(blk)
 
         if ch_blocks:
-            liv = chain_liveness(ch_blocks)
+            liv = chain_liveness(ch_blocks, arch=sample.arch)
             total_insns_all += liv.total_insns
             live_insns_all += liv.live_insns
             dead_insns_all += liv.dead_insns

@@ -16,3 +16,7 @@ out/
 *.sys
 .DS_Store
 Thumbs.db
+vmplens/ttd/_runtime/
+vmplens_ui_test_*/
+.vmplens_probes/
+.acceptance_logs/

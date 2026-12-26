@@ -1,0 +1,1127 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VMPLens Workbench — Non-Blocking VMProtect Analysis & Decompiler</title>
+  <!--__VMPLENS_BOOT__-->
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Persistent Session & Job Control Bar -->
+    <header class="top-bar">
+      <div class="top-row">
+        <div class="brand">
+          <span class="brand-logo">VL</span>
+          <span>VMPLens Workbench</span>
+          <span id="hdr-version" class="pill mono">v1.13</span>
+        </div>
+
+        <div class="target-group">
+          <button id="btn-pick-pe" class="btn" title="调用原生 Windows 文件选择框（零文件上传拷贝）">📂 选择 PE</button>
+          <input id="inp-pe-path" class="input-text path-input" type="text" placeholder="输入或选择本地 .exe / .dll / .sys 路径（仅读 4KB PE 头，<10ms 秒开不卡死）..." />
+          <button id="btn-load-pe" class="btn btn-primary">⚡ 秒开载入</button>
+        </div>
+
+        <div style="display:flex; align-items:center; gap:6px;">
+          <span id="badge-runtime-img" class="pill pill-amber">未绑定 image.bin</span>
+          <button id="btn-pick-img" class="btn btn-xs" title="绑定脱壳后的运行态内存镜像 image.bin">📂 绑定 Dump</button>
+          <button id="btn-clear-img" class="btn btn-xs hidden" title="解除当前绑定的运行态镜像">✖ 解除</button>
+        </div>
+
+        <div style="display:flex; align-items:center; gap:5px; margin-left:auto;">
+          <button id="btn-open-projects" class="btn btn-xs btn-proj-bar" title="项目管理与历史工作区（切换/新建/导出/恢复分析快照与历史会话）">
+            <span>📁</span>
+            <span id="lbl-top-project">项目管理</span>
+          </button>
+          <button id="btn-open-llm-cfg" class="btn btn-xs btn-llm-cfg" title="配置 DeepSeek / Gemini / OpenAI 兼容模型与 API Key">
+            <span id="dot-llm-status" class="status-dot"></span>
+            <span>⚙️</span>
+            <span id="lbl-active-llm">LLM 配置</span>
+          </button>
+          <button id="btn-admin-status" class="btn btn-xs btn-admin-pill hidden" type="button" title="当前 VMPLens 进程权限状态">🔓 标准权限</button>
+          <span id="pill-worker" class="pill pill-cyan mono">Worker: Idle</span>
+          <span id="pill-caps" class="pill mono" title="可选后端引擎状态">Engines: ...</span>
+        </div>
+      </div>
+
+      <!-- Auto-Discovered Companion Image Banner -->
+      <div id="companion-banner" class="companion-banner hidden">
+        <div id="companion-text">发现邻近目录存在运行态脱壳镜像：</div>
+        <div id="companion-actions" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
+      </div>
+
+      <!-- Missing Target PE Warning Banner (for moved/deleted PE files in historical projects) -->
+      <div id="missing-pe-banner" class="missing-pe-banner hidden">
+        <div id="missing-pe-text">⚠ 当前项目关联的 PE 文件已移动或不存在（仍可完整查看历史快照、笔记与 AI 会话记录）。</div>
+        <button id="btn-relocate-pe" class="btn btn-xs" type="button">📂 重新定位 PE</button>
+      </div>
+
+      <!-- Active Background Job Strip (with <5ms Hard Cancel) -->
+      <div id="job-strip" class="job-strip hidden">
+        <span class="pill pill-cyan mono" id="job-action-lbl">RUNNING</span>
+        <div class="progress-track">
+          <div id="job-progress-fill" class="progress-fill" style="width:5%;"></div>
+        </div>
+        <span id="job-pct-lbl" class="mono" style="font-size:11.5px; width:38px;">5%</span>
+        <span id="job-msg-lbl" style="flex:1; font-size:12px; color:#e2e8f0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Initializing worker...</span>
+        <span id="job-elapsed-lbl" class="mono" style="font-size:11.5px; color:#94a3b8;">0.0s</span>
+        <button id="btn-cancel-job" class="btn btn-danger btn-xs" title="立即强杀后台分析子进程（<5ms TerminateProcess），UI 零阻塞">⏹ 强制终止任务</button>
+      </div>
+
+      <!-- Equivalent Reproducible CLI Bar -->
+      <div class="cli-bar">
+        <span style="color:#64748b; user-select:none;">CLI &gt;</span>
+        <span id="cli-preview-text" class="cli-bar-cmd">vmplens ui</span>
+        <button id="btn-copy-cli" class="btn btn-xs">📋 复制命令</button>
+      </div>
+    </header>
+
+    <!-- Main Split Workspace -->
+    <div class="workspace-body">
+      <!-- Left Navigation Rail -->
+      <nav class="left-rail">
+        <div class="rail-project-card" id="rail-project-card">
+          <div class="rail-project-head">
+            <span class="rail-project-name" id="lbl-rail-project-name" title="当前活跃项目">未选择项目</span>
+            <button id="btn-rail-projects" class="btn btn-xs" type="button" title="打开项目管理与切换工作区">📁 管理</button>
+          </div>
+          <div class="rail-project-meta mono" id="lbl-rail-project-meta">0 会话 · 0 快照</div>
+          <div class="rail-target-bar" id="rail-target-bar">
+            <select id="sel-active-target" class="input-text mono rail-target-select" title="在当前工程内切换工作台分析目标（主程序 / .sys 驱动 / .dll / 伴随 .exe），AI 会话与笔记保持不中断">
+              <option value="">🎯 未载入目标</option>
+            </select>
+            <button id="btn-rail-add-target" class="btn btn-xs" type="button" title="向当前工程添加额外 .sys 驱动 / .dll / .exe 或自动扫描依赖">＋模块</button>
+          </div>
+        </div>
+        <button class="nav-item active" data-tab="tab-overview">
+          <span>① 概览与壳指纹</span>
+          <span id="badge-overview" class="nav-badge">-</span>
+        </button>
+        <button class="nav-item" data-tab="tab-dump-auto">
+          <span>② 脱壳 &amp; 一键 Auto</span>
+        </button>
+        <button class="nav-item" data-tab="tab-triage">
+          <span>③ 核心逻辑分诊</span>
+          <span id="badge-triage" class="nav-badge">-</span>
+        </button>
+        <button class="nav-item" data-tab="tab-xrefs-vmt">
+          <span>④ 交叉引用 &amp; 虚表</span>
+          <span id="badge-xrefs" class="nav-badge">-</span>
+        </button>
+        <button class="nav-item" data-tab="tab-diff-lca">
+          <span>⑤ 内存对比 &amp; 栈收敛</span>
+          <span id="badge-diff" class="nav-badge">-</span>
+        </button>
+        <button class="nav-item" data-tab="tab-cfg">
+          <span>⑥ 虚拟 CFG &amp; 仿真</span>
+          <span id="badge-cfg" class="nav-badge">-</span>
+        </button>
+        <button class="nav-item" data-tab="tab-decompile">
+          <span>⑦ 反编译 &amp; 导出</span>
+          <span id="badge-decomp" class="nav-badge">-</span>
+        </button>
+        <button class="nav-item" data-tab="tab-diagnostics">
+          <span>⑧ 缺陷诊断 &amp; 日志</span>
+          <span id="badge-diag" class="nav-badge">-</span>
+        </button>
+        <button class="nav-item" data-tab="tab-ai-chat">
+          <span>⑨ AI 业务分析</span>
+          <span id="badge-ai" class="nav-badge nav-badge-ai">AI</span>
+        </button>
+
+        <div class="rail-footer">
+          <div id="lbl-fast-sla">秒开延迟: 尚未载入</div>
+          <div>架构保护: 隔离 Worker 子进程 + LRU(2) 热缓存</div>
+        </div>
+      </nav>
+
+      <!-- Right Stage Panels -->
+      <main class="main-stage">
+        <!-- TAB 1: Overview & Fingerprint (<10ms Instant Load + On-Demand M2-M10) -->
+        <section id="tab-overview" class="tab-panel active">
+          <div id="overview-empty" class="empty-placeholder">
+            <h3 style="margin:0 0 8px 0; color:#e2e8f0;">尚未载入目标程序</h3>
+            <div>点击左上角 <b>📂 选择 PE</b> 或粘贴本地 <code>.exe / .dll / .sys</code> 路径后点击 <b>⚡ 秒开载入</b>。</div>
+            <div style="margin-top:6px; font-size:12px;">采用 <code>4 KB</code> PE 头直读与固定切片采样熵技术，即使打开数百 MB 加壳主程序也只需 <b>&lt; 10 ms</b>，绝不阻塞窗口响应。</div>
+          </div>
+
+          <div id="overview-content" class="hidden" style="display:flex; flex-direction:column; gap:14px;">
+            <div class="kpi-grid" id="overview-kpis"></div>
+
+            <div class="two-col">
+              <div class="card">
+                <div class="card-header">
+                  <h3 class="card-title">🛡️ 加壳指纹与代际策略（VmpVersionProfile）</h3>
+                  <div style="display:flex; gap:6px;">
+                    <button id="btn-calc-sha256" class="btn btn-xs">🔢 计算完整 SHA-256</button>
+                    <button id="btn-go-dump" class="btn btn-emerald btn-xs">🚀 前往脱壳 / 一键分析</button>
+                  </div>
+                </div>
+                <div id="overview-fp-detail"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <h3 class="card-title">⚙️ 按需深度扫描：M2–M10 虚拟机机制 &amp; Handler 普查</h3>
+                  <button id="btn-run-mechanisms" class="btn btn-primary btn-xs">🔬 扫描 M2–M10 与覆盖率</button>
+                </div>
+                <div id="mechanisms-result-box">
+                  <div style="color:var(--text-muted); font-size:12px;">
+                    为确保载入 <code>.exe</code> 0 卡顿，深度反汇编扫描不会自动在文件打开时运行。点击右上角按钮在后台子进程异步扫描 <code>M2–M10</code> 架构特征并预热 <code>AnalysisContext</code> 缓存。
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div id="overview-driver-card" class="card hidden">
+              <div class="card-header">
+                <h3 class="card-title">🔧 驱动特征 / 模块体检 &amp; 跨模块 IOCTL 映射</h3>
+                <div style="display:flex; gap:6px; align-items:center;">
+                  <span id="lbl-driver-fw" class="pill pill-cyan mono"></span>
+                  <button id="btn-overview-inspect-mod" class="btn btn-xs btn-emerald" type="button" title="运行完整驱动体检 + 交叉引用 + 核心函数分诊并自动同步到 AI 引用目录">⚡ 深度分析模块</button>
+                  <button id="btn-overview-ask-driver" class="btn btn-xs btn-primary" type="button">🤖 问 AI 联动分析</button>
+                </div>
+              </div>
+              <div id="overview-driver-body"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">📊 PE 节布局、Zero-Raw 压缩态与采样香农熵</h3>
+                <span id="lbl-sec-summary" class="pill mono"></span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>节名</th>
+                      <th>RVA</th>
+                      <th>VirtualSize</th>
+                      <th>RawSize</th>
+                      <th>落盘率</th>
+                      <th>采样熵 (0–8)</th>
+                      <th>权限</th>
+                      <th>状态标记</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbody-sections"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: Live Zero-Invasion Dump & One-Click Auto Pipeline -->
+        <section id="tab-dump-auto" class="tab-panel">
+          <div class="two-col">
+            <!-- Left: Zero-Invasion Process Dumper -->
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">🧲 零入侵运行态内存提取（Win32 Dumper）</h3>
+                <button id="btn-refresh-procs" class="btn btn-xs">🔄 刷新运行中进程</button>
+              </div>
+              <p style="margin:0 0 10px 0; color:var(--text-secondary); font-size:12px;">
+                仅使用只读 <code>PROCESS_VM_READ | VirtualQueryEx</code>，严格跳过 <code>PAGE_GUARD</code> 一次性惰性解密陷阱页，零调试器附加、零内存篡改，自动修复反 Dump 抹除的 PE 头并校准 ASLR 基址。
+              </p>
+
+              <div style="display:flex; gap:6px; margin-bottom:8px;">
+                <input id="inp-proc-filter" class="input-text" style="flex:1;" type="text" placeholder="搜索进程名或 PID（与当前目标同名进程自动置顶高亮）..." />
+                <input id="inp-dump-pid" class="input-text mono" style="width:110px;" type="text" placeholder="PID (可选)" />
+              </div>
+
+              <div class="table-wrap" style="max-height:230px; overflow-y:auto; margin-bottom:10px;">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>PID</th>
+                      <th>进程名</th>
+                      <th>线程</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbody-procs">
+                    <tr><td colspan="4" style="color:var(--text-muted);">点击“刷新运行中进程”枚举本机进程...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap; margin-bottom:10px;">
+                <label style="display:flex; align-items:center; gap:5px; cursor:pointer;">
+                  <input id="chk-dump-minidump" type="checkbox" checked />
+                  <span>同时采集栈/堆上下文快照 (<code>context.dmp</code>)</span>
+                </label>
+                <label style="display:flex; align-items:center; gap:5px; cursor:pointer;">
+                  <input id="chk-dump-full" type="checkbox" />
+                  <span>全量内存 Minidump</span>
+                </label>
+              </div>
+
+              <div class="safety-box" style="margin-bottom:10px;">
+                <label style="display:flex; align-items:flex-start; gap:7px; cursor:pointer;">
+                  <input id="chk-dump-spawn" type="checkbox" style="margin-top:3px;" />
+                  <span>
+                    <b>显式授权启动脱壳 (<code>--spawn</code>)</b>：目标未运行时，由分析器启动当前 PE、轮询区段熵值直到解压完成、抓取干净镜像后自动结束进程（仅在受控分析环境勾选）。
+                  </span>
+                </label>
+                <div style="display:flex; gap:8px; align-items:center; margin-top:6px;">
+                  <span>超时(秒):</span>
+                  <input id="inp-spawn-timeout" class="input-text mono" style="width:70px;" type="number" value="15" min="2" max="120" />
+                  <label style="display:flex; align-items:center; gap:4px; cursor:pointer;">
+                    <input id="chk-keep-alive" type="checkbox" />
+                    <span>Dump 后保留子进程存活</span>
+                  </label>
+                </div>
+              </div>
+
+              <div style="display:flex; gap:8px;">
+                <button id="btn-run-dump" class="btn btn-emerald">📸 执行运行态 Dump 并自动绑定</button>
+              </div>
+              <div id="dump-result-box" style="margin-top:10px;"></div>
+            </div>
+
+            <!-- Right: One-Click Auto Pipeline -->
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">⚡ 一键全链路自动分析与重编译（<code>vmplens auto</code>）</h3>
+              </div>
+              <p style="margin:0 0 10px 0; color:var(--text-secondary); font-size:12px;">
+                共享单份 <code>AnalysisContext</code> 串行自动完成：指纹/脱壳 → <code>M2–M10</code> 机制 → 运行态字符串/GUID 对比 → 核心业务分诊 → <code>Unicorn+Z3</code> 反编译与 <code>.devirt.exe</code> 重编译 → Frida/WinDbg 脚本与 <code>SUMMARY.md</code> 报告。
+              </p>
+
+              <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; margin-bottom:10px;">
+                <div>
+                  <div style="font-size:11px; color:var(--text-secondary);">分诊 Top-K 函数</div>
+                  <input id="inp-auto-triage-k" class="input-text mono" style="width:100%;" type="number" value="20" min="1" max="100" />
+                </div>
+                <div>
+                  <div style="font-size:11px; color:var(--text-secondary);">反编译 Top-K 虚拟机函数</div>
+                  <input id="inp-auto-decomp-k" class="input-text mono" style="width:100%;" type="number" value="3" min="0" max="25" />
+                </div>
+                <div>
+                  <div style="font-size:11px; color:var(--text-secondary);">前端提取模式</div>
+                  <select id="sel-auto-mode" class="input-text" style="width:100%;">
+                    <option value="auto">auto (推荐混合)</option>
+                    <option value="emulate">emulate (Unicorn+Z3)</option>
+                    <option value="static">static (纯静态字节码)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div style="margin-bottom:10px;">
+                <div style="font-size:11px; color:var(--text-secondary); margin-bottom:3px;">自定义输出目录（留空则默认输出至样本同级目录 <code>vmplens_out_&lt;样本名&gt;</code>）</div>
+                <input id="inp-auto-outdir" class="input-text path-input" style="width:100%;" type="text" placeholder="留空默认输出至目标 PE 同级目录..." />
+              </div>
+
+              <div class="safety-box" style="margin-bottom:10px;">
+                <label style="display:flex; align-items:center; gap:7px; cursor:pointer;">
+                  <input id="chk-auto-spawn" type="checkbox" />
+                  <span>若尚未绑定 <code>image.bin</code> 且目标处于加壳压缩态，显式允许 <code>--spawn</code> 自动启动脱壳</span>
+                </label>
+              </div>
+
+              <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button id="btn-run-auto" class="btn btn-primary">🚀 启动一键全流水线分析</button>
+                <button id="btn-copy-ai-context" class="btn btn-emerald hidden">🤖 一键复制 AI 业务分析上下文 (AI_CONTEXT.md)</button>
+                <button id="btn-reveal-auto-out" class="btn hidden">📂 在资源管理器打开产物目录</button>
+              </div>
+
+              <div id="auto-result-box" style="margin-top:12px;"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: Core Business-Logic Triage -->
+        <section id="tab-triage" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">🎯 核心业务逻辑语义分诊（IDF 领域评分 + VM_SANDWICH 守卫识别）</h3>
+              <div style="display:flex; gap:8px; align-items:center;">
+                <input id="inp-triage-search" class="input-text" type="text" placeholder="按函数 RVA / 领域 / API / 模式过滤..." style="width:240px;" />
+                <input id="inp-triage-topk" class="input-text mono" type="number" value="40" min="5" max="200" style="width:75px;" title="Top K" />
+                <button id="btn-run-triage" class="btn btn-primary">🔍 运行核心分诊</button>
+              </div>
+            </div>
+            <div id="triage-kpis" class="kpi-grid" style="margin-bottom:12px;"></div>
+
+            <h4 style="margin:8px 0 6px 0; color:#93c5fd;">1. 高价值虚拟化入口候选 <code>(vm_enter_rva, pushed_key)</code> — 一键送入虚拟 CFG / 反编译</h4>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>调用点 RVA</th>
+                    <th>VM_ENTER Hub</th>
+                    <th>解密 Key</th>
+                    <th>所属上层函数</th>
+                    <th>分诊得分</th>
+                    <th>一键联动操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-triage-vm">
+                  <tr><td colspan="6" style="color:var(--text-muted);">点击右上角“运行核心分诊”定位关键虚拟机函数...</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h4 style="margin:14px 0 6px 0; color:#93c5fd;">2. 原生/混合业务函数排名（含 <code>VM_SANDWICH_GATE</code> 与 <code>CONDITIONAL_VMT_GATE</code>）</h4>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>函数 RVA</th>
+                    <th>标签</th>
+                    <th>总分 (IDF+结构)</th>
+                    <th>业务领域</th>
+                    <th>结构模式</th>
+                    <th>关键外部 API / 字符串</th>
+                    <th>VM 调用</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-triage-fns">
+                  <tr><td colspan="8" style="color:var(--text-muted);">尚未运行分诊...</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div id="pager-triage-fns" class="pager-bar"></div>
+
+            <!-- Native Deobfuscated Disassembly Viewer (v1.7) -->
+            <div id="triage-disasm-panel" class="card hidden" style="margin-top:14px; border:1px solid rgba(56,189,248,0.35);">
+              <div class="card-header">
+                <h4 id="triage-disasm-title" class="card-title">📜 反混淆原生汇编视图</h4>
+                <div style="display:flex; gap:6px; align-items:center;">
+                  <span id="triage-disasm-stats" class="pill pill-cyan mono"></span>
+                  <button id="btn-ask-ai-disasm" class="btn btn-emerald btn-xs" title="携带当前反混淆汇编跳转到「⑨ AI 业务分析」深度解读">🤖 问 AI 分析此函数</button>
+                  <button id="btn-copy-native-disasm" class="btn btn-xs">📋 复制汇编</button>
+                  <button id="btn-close-native-disasm" class="btn btn-xs">✖ 关闭</button>
+                </div>
+              </div>
+              <div id="triage-disasm-outline" style="margin-bottom:8px; font-size:11.5px; color:var(--text-secondary);"></div>
+              <pre id="pre-native-disasm" class="code-view" style="max-height:420px; border:1px solid var(--border-subtle); border-radius:6px;"></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: Bidirectional Xrefs & C++ Hybrid VMT -->
+        <section id="tab-xrefs-vmt" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">🔗 双向交叉引用检索（混淆导入桩 API / VM_ENTER / 字符串 / IOCTL）</h3>
+              <div style="display:flex; gap:6px; align-items:center;">
+                <input id="inp-xrefs-query" class="input-text" style="width:250px;" type="text" placeholder="正则过滤 API 名 / C++ 符号 / RVA..." />
+                <button id="btn-run-xrefs" class="btn btn-primary">🔍 构建/检索交叉引用</button>
+              </div>
+            </div>
+            <div id="xrefs-summary" class="kpi-grid" style="margin-bottom:10px;"></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>解析符号 / API</th>
+                    <th>模块</th>
+                    <th>桩类型 (M1/M4)</th>
+                    <th>调用次数</th>
+                    <th>代表调用点 &amp; 所属函数</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-xrefs-apis">
+                  <tr><td colspan="5" style="color:var(--text-muted);">点击“构建/检索交叉引用”解析混淆导入表与调用图...</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div id="pager-xrefs" class="pager-bar"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">🧩 C++ 多态虚表（VMT）继承重写、MFC 消息映射与 M1/M4 导入桩还原</h3>
+              <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                <input id="inp-vmt-table" class="input-text mono" style="width:145px;" type="text" placeholder="基类/目标 VMT RVA" />
+                <input id="inp-vmt-compare" class="input-text mono" style="width:145px;" type="text" placeholder="对比派生 VMT RVA (可选)" />
+                <input id="inp-vmt-slot" class="input-text mono" style="width:115px;" type="text" placeholder="槽偏移 如 0x40" />
+                <button id="btn-run-vmt" class="btn btn-primary">🧩 分析虚表 &amp; 消息映射</button>
+              </div>
+            </div>
+            <div id="vmt-result-box">
+              <div style="color:var(--text-muted); font-size:12px;">支持最高 256 槽 C++ 虚表扫描、基类/派生类重写槽对比、MFC <code>AFX_MSGMAP</code>（<code>WM_COMMAND</code>/<code>BN_CLICKED</code> 控件 ID 路由）提取，以及 <code>VM_BRIDGE</code> 识别。</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">📋 跨节调用点实参 &amp; 命令码总表扫描（<code>.text</code> + <code>.vmp*</code>）</h3>
+              <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                <input id="inp-sweep-targets" class="input-text mono" style="width:220px;" type="text" placeholder="目标函数 RVA (逗号分隔 如 0x1213D0)" />
+                <input id="inp-sweep-slots" class="input-text mono" style="width:145px;" type="text" placeholder="虚表槽偏移 如 0x40" />
+                <button id="btn-run-sweep-callsites" class="btn btn-primary">📋 扫描调用点矩阵</button>
+              </div>
+            </div>
+            <div id="sweep-result-box">
+              <div style="color:var(--text-muted); font-size:12px;">输入协议收发/状态汇点 RVA 或虚表槽偏移，一次性穷举全模块（含混淆内联跳板与 <code>.vmp*</code> 外调）调用点并折叠栈/寄存器实参频率总表。</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: Runtime Memory Diff & Callstack LCA -->
+        <section id="tab-diff-lca" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">🧬 运行态镜像差异对比（脱壳后新解密字符串 / RFC-4122 GUID / 节页物化）</h3>
+              <div style="display:flex; gap:6px; align-items:center;">
+                <input id="inp-diff-filter" class="input-text" style="width:220px;" type="text" placeholder="实时过滤解密字符串或节名..." />
+                <input id="inp-diff-minlen" class="input-text mono" style="width:70px;" type="number" value="5" min="3" max="40" title="最小字符串长度" />
+                <button id="btn-run-diff" class="btn btn-primary">🔎 对比运行态镜像 (Diff)</button>
+              </div>
+            </div>
+            <div id="diff-summary-box" style="margin-bottom:10px;"></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>节名</th>
+                    <th>RVA</th>
+                    <th>编码</th>
+                    <th>运行态新物化字符串内容</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-diff-strings">
+                  <tr><td colspan="4" style="color:var(--text-muted);">绑定 <code>image.bin</code> 后点击“对比运行态镜像”提取运行期解密字符串与 GUID...</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div id="pager-diff" class="pager-bar"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">🧭 外部 API 调用栈收敛与 Pass-vs-Fail 分叉定位（Callstack LCA）</h3>
+              <div style="display:flex; gap:6px; align-items:center;">
+                <button id="btn-pick-trace" class="btn btn-xs">📂 选择主栈日志</button>
+                <input id="inp-trace-path" class="input-text mono" style="width:220px;" type="text" placeholder="WinDbg / x64dbg / Frida 栈文件路径..." />
+                <button id="btn-pick-cmp-trace" class="btn btn-xs">📂 对比栈 (可选)</button>
+                <input id="inp-cmp-trace-path" class="input-text mono" style="width:190px;" type="text" placeholder="失败/成功对照栈路径..." />
+                <button id="btn-run-correlate" class="btn btn-primary btn-xs">🧭 定位 LCA 决策门</button>
+              </div>
+            </div>
+            <div id="correlate-result-box">
+              <div style="color:var(--text-muted); font-size:12px;">将动态捕获的外部 API 调用回溯栈映射回模块 RVA，自动计算最近公共祖先（LCA）函数及授权成功/失败首次分叉位置。</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 6: Interactive Virtual CFG & Concolic Micro-Emulator -->
+        <section id="tab-cfg" class="tab-panel">
+          <div class="card" style="padding:10px 14px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span style="font-weight:700;">目标地址 (<code>--at</code>):</span>
+              <input id="inp-cfg-at" class="input-text mono" style="width:135px;" type="text" placeholder="如 0x12C0" />
+              <span>显式 Key (可选):</span>
+              <input id="inp-cfg-key" class="input-text mono" style="width:125px;" type="text" placeholder="如 0x00405600" />
+              <span>引擎:</span>
+              <select id="sel-cfg-engine" class="input-text">
+                <option value="cfg_auto">智能混合 CFG (静态优先，受阻自动切换 Unicorn+Z3)</option>
+                <option value="devirt_cfg">纯静态字节码虚拟 CFG (devirt --cfg --solve)</option>
+                <option value="emulate">Unicorn + Z3 混合符号微仿真 (emulate)</option>
+              </select>
+              <span>最大块/路径:</span>
+              <input id="inp-cfg-limit" class="input-text mono" style="width:68px;" type="number" value="40" min="4" max="128" />
+              <button id="btn-run-cfg" class="btn btn-primary">🕸️ 重建虚拟控制流图</button>
+              <button id="btn-cfg-to-decomp" class="btn btn-emerald">🧬 反编译此目标</button>
+            </div>
+          </div>
+
+          <div class="cfg-workbench">
+            <div class="cfg-canvas-card">
+              <div class="cfg-toolbar">
+                <button id="btn-cfg-fit" class="btn btn-xs">居中适配</button>
+                <button id="btn-cfg-zin" class="btn btn-xs">＋</button>
+                <button id="btn-cfg-zout" class="btn btn-xs">－</button>
+              </div>
+              <div id="cfg-svg-host" class="cfg-svg-host">
+                <div class="empty-placeholder" style="margin:40px;">
+                  输入虚拟化调用点 RVA（或在“③ 核心逻辑分诊”中点击 <b>虚拟 CFG</b>）以生成可拖拽缩放的虚拟基本块图。
+                </div>
+              </div>
+            </div>
+
+            <aside class="cfg-inspector">
+              <div style="display:flex; align-items:center; justify-content:space-between;">
+                <h4 style="margin:0; color:#f8fafc;">🔎 虚拟基本块指令检查器</h4>
+                <span id="cfg-blk-badge" class="pill mono">-</span>
+              </div>
+              <div id="cfg-blk-detail" style="font-size:12px; color:var(--text-secondary);">
+                点击左侧有向图中的任意基本块节点，查看该块解码出的全部虚拟机字节码序列、滚动密钥变化、Z3 分支约束及单步 Handler 符号提升（<code>lift</code>）。
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <!-- TAB 7: Split-Pane Decompiler, Keystone .devirt PE & Snapshot Scripts -->
+        <section id="tab-decompile" class="tab-panel">
+          <div class="card" style="padding:10px 14px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span style="font-weight:700;">反编译目标 RVA (逗号分隔或留空取分诊 Top-K):</span>
+              <input id="inp-dec-at" class="input-text mono" style="width:185px;" type="text" placeholder="留空自动反编译 Top-K..." />
+              <span>显式 Key:</span>
+              <input id="inp-dec-key" class="input-text mono" style="width:115px;" type="text" placeholder="可选" />
+              <span>Top-K:</span>
+              <input id="inp-dec-topk" class="input-text mono" style="width:62px;" type="number" value="2" min="1" max="20" />
+              <span>模式:</span>
+              <select id="sel-dec-mode" class="input-text">
+                <option value="auto">auto (智能混合 + L4 闭式兜底)</option>
+                <option value="emulate">emulate (Unicorn + Z3)</option>
+                <option value="static">static (纯静态字节码)</option>
+              </select>
+              <label style="display:flex; align-items:center; gap:5px; cursor:pointer;">
+                <input id="chk-dec-export-pe" type="checkbox" checked />
+                <span>导出 <code>.devirt.exe</code> (供 IDA/Ghidra F5)</span>
+              </label>
+              <button id="btn-run-decompile" class="btn btn-primary">🧬 执行 SSA 优化与反编译</button>
+              <button id="btn-gen-frida" class="btn btn-xs" title="生成目标入口上下文采集脚本">🎯 Frida 脚本</button>
+              <button id="btn-gen-windbg" class="btn btn-xs" title="生成 WinDbg 快照脚本">🎯 WinDbg 脚本</button>
+            </div>
+          </div>
+
+          <div id="decomp-meta-bar" class="hidden" style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+            <div id="decomp-fn-tabs" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <span id="decomp-stats-pill" class="pill pill-emerald mono"></span>
+              <button id="btn-reveal-devirt-pe" class="btn btn-emerald btn-xs hidden">📂 定位 .devirt PE</button>
+            </div>
+          </div>
+
+          <div class="decomp-split">
+            <div class="code-pane">
+              <div class="code-pane-hdr">
+                <span>优化后三地址静态单赋值中间表示（VIR SSA IR — 6-Pass ADCE/SCCP/MBA）</span>
+                <button id="btn-copy-ir" class="btn btn-xs">复制 IR</button>
+              </div>
+              <pre id="pre-vir-ir" class="code-view">/* 尚未运行反编译。支持从“③ 核心逻辑分诊”一键送入或直接点击上方按钮。 */</pre>
+            </div>
+
+            <div class="code-pane">
+              <div class="code-pane-hdr">
+                <span id="hdr-pseudo-c-title">结构化伪代码（Structured Pseudo-C / 脚本输出）</span>
+                <div style="display:flex; gap:6px; align-items:center;">
+                  <button id="btn-ask-ai-decomp" class="btn btn-emerald btn-xs" title="携带当前反编译伪 C 跳转到「⑨ AI 业务分析」深度解读">🤖 问 AI 解读伪 C</button>
+                  <button id="btn-copy-c" class="btn btn-xs">复制代码</button>
+                </div>
+              </div>
+              <pre id="pre-pseudo-c" class="code-view">/* 结构化 C 伪代码将在此处高亮展示 */</pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 8: Engine Defect Diagnostics & Persistent Job Audit Journal -->
+        <section id="tab-diagnostics" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">🩺 当前样本引擎黑匣子缺陷自检与排障透视（<code>diagnostics.json</code>）</h3>
+              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                <label style="display:flex; align-items:center; gap:5px; cursor:pointer; font-size:12px;">
+                  <input id="chk-diag-with-decomp" type="checkbox" />
+                  <span>附带实时抽样反编译审计</span>
+                </label>
+                <button id="btn-run-diagnostics" class="btn btn-primary">🩺 运行/刷新缺陷自检</button>
+                <button id="btn-copy-diag-md" class="btn btn-emerald">📋 一键复制 AI 排障摘要</button>
+              </div>
+            </div>
+            <div id="diag-report-box">
+              <div style="color:var(--text-muted); font-size:12px;">
+                点击右上角 <b>🩺 运行/刷新缺陷自检</b>（或在“② 脱壳 &amp; 一键 Auto”完成后自动生成），集中检视：分阶段耗时瓶颈、未解出 <code>M1/M4</code> 混淆导入桩汇编切片、未推断完寄存器的 <code>VM_ENTER</code> Hub、各反编译函数每条路径的具体 <code>stop_reason</code>、残留异常符号（<code>flags_</code> / <code>stack_0x</code> / <code>~(-)</code>）及 <code>.devirt</code> 跳板补丁覆盖明细。
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">📜 持久化历史任务审计账本（关闭窗口或异常崩溃后仍可追溯）</h3>
+              <div style="display:flex; gap:8px; align-items:center;">
+                <span id="lbl-audit-log-path" class="pill mono">~/.vmplens/logs/ui_jobs.jsonl</span>
+                <button id="btn-refresh-history" class="btn btn-xs">🔄 刷新历史日志</button>
+              </div>
+            </div>
+            <div class="table-wrap" style="max-height:260px; overflow-y:auto;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>完成时间</th>
+                    <th>动作</th>
+                    <th>状态</th>
+                    <th>耗时</th>
+                    <th>目标样本 / 摘要</th>
+                    <th>详细堆栈 &amp; 日志</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-job-history">
+                  <tr><td colspan="6" style="color:var(--text-muted);">正在读取本地任务审计账本...</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div id="history-detail-wrap" class="hidden" style="margin-top:10px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
+                <span id="lbl-history-detail-title" class="mono" style="font-weight:700; color:#7dd3fc;">任务详情</span>
+                <button id="btn-copy-history-detail" class="btn btn-xs">📋 复制此条任务日志</button>
+              </div>
+              <pre id="pre-history-detail" class="code-view" style="max-height:240px; border:1px solid var(--border-subtle); border-radius:6px;"></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 9: AI Business-Logic Summary, Q&A & Optional Agent Drill-Down (v1.8) -->
+        <section id="tab-ai-chat" class="tab-panel tab-panel-ai">
+          <div class="ai-workbench">
+            <!-- Left Pane: 3-Subtab Sidebar (Sessions / Context Aggregator / Project Notes & Bookmarks) -->
+            <aside class="ai-context-pane">
+              <div class="ai-side-tabs" id="ai-side-tabs">
+                <button type="button" class="ai-side-tab active" data-ai-side="sessions">💬 会话 (<span id="lbl-ai-sess-cnt">0</span>)</button>
+                <button type="button" class="ai-side-tab" data-ai-side="targets">🧩 模块 (<span id="lbl-ai-tgt-cnt">0</span>)</button>
+                <button type="button" class="ai-side-tab" data-ai-side="context">📦 上下文</button>
+                <button type="button" class="ai-side-tab" data-ai-side="notes">📝 笔记</button>
+              </div>
+
+              <!-- Subtab 1b: Project Multi-Target Modules & Dependencies Manager (v1.13) -->
+              <div id="ai-side-targets" class="ai-side-panel">
+                <div style="display:flex; gap:4px; flex-wrap:wrap;">
+                  <button id="btn-tgt-discover" class="btn btn-primary btn-xs" style="flex:1; justify-content:center;" type="button" title="自动扫描同目录、modules.json 与系统驱动目录中的私有 DLL / .sys 驱动 / 伴随 EXE">🔍 扫描依赖</button>
+                  <button id="btn-tgt-analyze-all" class="btn btn-emerald btn-xs" style="flex:1; justify-content:center;" type="button" title="仅对已勾选的指定模块执行深度分析（若扫描候选框里有已勾选项会自动先加入工程再分析）">⚡ 分析所选</button>
+                </div>
+                <div style="display:flex; gap:4px; flex-wrap:wrap;">
+                  <button id="btn-tgt-add-pe" class="btn btn-xs" style="flex:1; justify-content:center;" type="button" title="选择本地 .sys 驱动 / .dll / .exe（支持多选）加入工程">📂 加 PE/驱动</button>
+                  <button id="btn-tgt-add-att" class="btn btn-xs" style="flex:1; justify-content:center;" type="button" title="添加非 PE 辅助资料（固件 .bin / 注册表 .reg / Frida 日志等）供 AI 引用">📎 加辅助资料</button>
+                </div>
+                <div style="display:flex; gap:4px;">
+                  <input id="inp-tgt-quick-path" class="input-text mono" style="flex:1; min-width:0; font-size:11px; padding:3px 6px;" type="text" placeholder="或直接粘贴 .sys / .dll / .exe / 资料路径..." />
+                  <button id="btn-tgt-quick-add" class="btn btn-xs" type="button">＋添加</button>
+                </div>
+                <div id="tgt-discover-box" class="tgt-discover-box hidden"></div>
+                <div id="ai-target-list" class="tgt-list">
+                  <div class="ai-sess-empty">载入工程后可在此添加并切换分析驱动（.sys）、私有 DLL、伴随 EXE 或辅助资料。</div>
+                </div>
+              </div>
+
+              <!-- Subtab 1: Persistent Session Manager -->
+              <div id="ai-side-sessions" class="ai-side-panel active">
+                <div style="display:flex; gap:6px; align-items:center;">
+                  <button id="btn-ai-new-session" class="btn btn-primary btn-xs" style="flex:1; justify-content:center;" type="button">➕ 新建会话</button>
+                  <label style="display:flex; align-items:center; gap:4px; font-size:11px; color:var(--text-secondary); cursor:pointer; white-space:nowrap;" title="勾选后跨全部项目搜索历史对话内容、思考链与 RVA">
+                    <input id="chk-sess-global-search" type="checkbox" />
+                    <span>跨项目</span>
+                  </label>
+                </div>
+                <input id="inp-ai-sess-search" class="input-text" style="width:100%; font-size:11.5px;" type="text" placeholder="🔎 搜索会话标题、内容、RVA..." />
+                <div id="ai-session-list" class="ai-session-list">
+                  <div class="ai-sess-empty">尚无历史会话。发起提问或点击「➕ 新建会话」将自动持久保存。</div>
+                </div>
+              </div>
+
+              <!-- Subtab 2: Multi-Source Context Aggregator -->
+              <div id="ai-side-context" class="ai-side-panel">
+                <div class="card-header" style="margin-bottom:2px;">
+                  <h3 class="card-title" style="font-size:12.5px;">📦 分析上下文汇总</h3>
+                  <button id="btn-ai-refresh-ctx" class="btn btn-xs" title="重新汇总当前会话数据与磁盘分析产物">🔄 刷新</button>
+                </div>
+
+                <div class="ai-outdir-box">
+                  <div style="font-size:11px; color:var(--text-secondary); margin-bottom:4px;">
+                    产物目录（留空自动发现 <code>vmplens_out_*</code> / <code>AI_CONTEXT.md</code>）
+                  </div>
+                  <div style="display:flex; gap:4px;">
+                    <input id="inp-ai-outdir" class="input-text mono" style="flex:1; min-width:0; font-size:11.5px;" type="text" placeholder="自动发现或手动粘贴产物目录路径..." />
+                    <button id="btn-ai-pick-outdir" class="btn btn-xs" title="选择已有 AI_CONTEXT.md 或产物目录内任意文件">📂</button>
+                  </div>
+                  <div id="lbl-ai-discovered-dir" class="ai-discovered-hint mono">尚未扫描产物目录</div>
+                </div>
+
+                <div class="ai-sec-list" id="ai-sec-checklist">
+                  <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:5px;">
+                    <span style="font-size:11px; font-weight:700; color:#93c5fd;">注入策略：</span>
+                    <select id="sel-ai-ctx-mode" class="input-text" style="padding:2px 6px; font-size:11px; flex:1; min-width:0;" title="精简引用模式仅内联核心锚点，其余以 1 行引用目录供 AI 按需调 MCP 查询">
+                      <option value="reference" selected>⚡ 精简引用 (推荐 · 省 Token)</option>
+                      <option value="inline">📦 摘要内联 (全部塞入上下文)</option>
+                    </select>
+                  </div>
+                  <div style="font-size:10.5px; color:var(--text-muted); margin-bottom:4px;">勾选启用，点击右侧标签可单项切换「内联 / 引用」：</div>
+                  <label class="ai-sec-row"><input type="checkbox" class="chk-ai-sec" value="overview" checked /><span class="ai-sec-dot" data-sec-dot="overview"></span><span>PE 概览 / 壳指纹 / 节表</span><button type="button" class="ai-sec-mode-pill inline" data-sec-mode="overview" title="点击切换该项为内联或引用">内联</button></label>
+                  <label class="ai-sec-row"><input type="checkbox" class="chk-ai-sec" value="project_targets" checked /><span class="ai-sec-dot" data-sec-dot="project_targets"></span><span>工程附加模块 / .sys 驱动依赖</span><button type="button" class="ai-sec-mode-pill inline" data-sec-mode="project_targets" title="点击切换该项为内联或引用">内联</button></label>
+                  <label class="ai-sec-row"><input type="checkbox" class="chk-ai-sec" value="project_notes" checked /><span class="ai-sec-dot" data-sec-dot="project_notes"></span><span>项目笔记与地址书签</span><button type="button" class="ai-sec-mode-pill inline" data-sec-mode="project_notes" title="点击切换该项为内联或引用">内联</button></label>
+                  <label class="ai-sec-row"><input type="checkbox" class="chk-ai-sec" value="native_disasm" checked /><span class="ai-sec-dot" data-sec-dot="native_disasm"></span><span>反混淆原生汇编切片</span><button type="button" class="ai-sec-mode-pill inline" data-sec-mode="native_disasm" title="点击切换该项为内联或引用">内联</button></label>
+                  <label class="ai-sec-row"><input type="checkbox" class="chk-ai-sec" value="ai_context" checked /><span class="ai-sec-dot" data-sec-dot="ai_context"></span><span>AI_CONTEXT / SUMMARY 汇总</span><button type="button" class="ai-sec-mode-pill ref" data-sec-mode="ai_context" title="点击切换该项为内联或引用">引用</button></label>
+                  <label class="ai-sec-row"><input type="checkbox" class="chk-ai-sec" value="triage" checked /><span class="ai-sec-dot" data-sec-dot="triage"></span><span>核心业务分诊 Top 函数</span><button type="button" class="ai-sec-mode-pill ref" data-sec-mode="triage" title="点击切换该项为内联或引用">引用</button></label>
+                  <label class="ai-sec-row"><input type="checkbox" class="chk-ai-sec" value="xrefs" checked /><span class="ai-sec-dot" data-sec-dot="xrefs"></span><span>API / 字符串 / IOCTL 交叉引用</span><button type="button" class="ai-sec-mode-pill ref" data-sec-mode="xrefs" title="点击切换该项为内联或引用">引用</button></label>
+                  <label class="ai-sec-row"><input type="checkbox" class="chk-ai-sec" value="vmt" checked /><span class="ai-sec-dot" data-sec-dot="vmt"></span><span>C++ 虚表 (VMT) &amp; 混淆导入桩</span><button type="button" class="ai-sec-mode-pill ref" data-sec-mode="vmt" title="点击切换该项为内联或引用">引用</button></label>
+                  <label class="ai-sec-row"><input type="checkbox" class="chk-ai-sec" value="diff" checked /><span class="ai-sec-dot" data-sec-dot="diff"></span><span>运行态解密字符串 &amp; GUID</span><button type="button" class="ai-sec-mode-pill ref" data-sec-mode="diff" title="点击切换该项为内联或引用">引用</button></label>
+                  <label class="ai-sec-row"><input type="checkbox" class="chk-ai-sec" value="correlate" checked /><span class="ai-sec-dot" data-sec-dot="correlate"></span><span>调用栈收敛 (LCA) &amp; Pass/Fail 分叉</span><button type="button" class="ai-sec-mode-pill ref" data-sec-mode="correlate" title="点击切换该项为内联或引用">引用</button></label>
+                  <label class="ai-sec-row"><input type="checkbox" class="chk-ai-sec" value="decompile" checked /><span class="ai-sec-dot" data-sec-dot="decompile"></span><span>反编译 SSA / 伪 C 代码</span><button type="button" class="ai-sec-mode-pill ref" data-sec-mode="decompile" title="点击切换该项为内联或引用">引用</button></label>
+                  <label class="ai-sec-row"><input type="checkbox" class="chk-ai-sec" value="mechanisms" checked /><span class="ai-sec-dot" data-sec-dot="mechanisms"></span><span>M2–M10 虚拟机架构机制</span><button type="button" class="ai-sec-mode-pill ref" data-sec-mode="mechanisms" title="点击切换该项为内联或引用">引用</button></label>
+                  <label class="ai-sec-row"><input type="checkbox" class="chk-ai-sec" value="diagnostics" checked /><span class="ai-sec-dot" data-sec-dot="diagnostics"></span><span>引擎诊断与盲区摘要</span><button type="button" class="ai-sec-mode-pill ref" data-sec-mode="diagnostics" title="点击切换该项为内联或引用">引用</button></label>
+                </div>
+
+                <div class="ai-budget-box">
+                  <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:5px;">
+                    <span style="font-size:11px; color:var(--text-secondary);">上下文预算：</span>
+                    <select id="sel-ai-budget" class="input-text mono" style="padding:2px 6px; font-size:11.5px;">
+                      <option value="16000">16K 字符 (快速省 Token)</option>
+                      <option value="32000" selected>32K 字符 (推荐平衡)</option>
+                      <option value="64000">64K 字符 (长上下文)</option>
+                      <option value="128000">128K 字符 (全量深度)</option>
+                    </select>
+                  </div>
+                  <div class="ai-budget-track">
+                    <div id="ai-ctx-bar-fill" class="ai-budget-fill" style="width:0%;"></div>
+                  </div>
+                  <div id="lbl-ai-ctx-stats" class="mono" style="font-size:11px; color:var(--text-secondary); margin-top:4px;">0 chars · ~0 tokens</div>
+                </div>
+
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                  <button id="btn-toggle-ai-preview" class="btn btn-xs" style="flex:1;">👁️ 预览上下文</button>
+                  <button id="btn-copy-ai-agg" class="btn btn-xs" style="flex:1;">📋 复制汇总</button>
+                </div>
+
+                <pre id="pre-ai-ctx-preview" class="code-view ai-ctx-preview hidden"></pre>
+              </div>
+
+              <!-- Subtab 3: Project Markdown Notes & Address Bookmarks -->
+              <div id="ai-side-notes" class="ai-side-panel">
+                <div class="card-header" style="margin-bottom:2px;">
+                  <h3 class="card-title" style="font-size:12.5px;">📝 项目分析笔记</h3>
+                  <div style="display:flex; gap:4px; align-items:center;">
+                    <span id="lbl-notes-save-status" class="mono" style="font-size:10.5px; color:#6ee7b7;">已同步</span>
+                    <button id="btn-save-notes-now" class="btn btn-xs" type="button">💾 保存</button>
+                  </div>
+                </div>
+                <textarea id="inp-project-notes" class="input-text ai-notes-textarea" rows="8" placeholder="沉淀关键函数语义、协议字段、鉴权逻辑（自动保存并作为跨会话知识注入新 AI 会话）..."></textarea>
+
+                <div style="font-size:11.5px; font-weight:700; color:#93c5fd; margin-top:4px;">🔖 关键地址书签（Shift+点击对话地址可快藏）</div>
+                <div style="display:flex; gap:4px;">
+                  <input id="inp-bm-rva" class="input-text mono" style="width:88px; font-size:11px; padding:3px 6px;" type="text" placeholder="0x10DC40" />
+                  <input id="inp-bm-label" class="input-text" style="flex:1; min-width:0; font-size:11px; padding:3px 6px;" type="text" placeholder="语义标注..." />
+                  <button id="btn-add-bookmark" class="btn btn-xs btn-primary" type="button">＋</button>
+                </div>
+                <div id="project-bookmarks-list" class="ai-bm-list">
+                  <div class="ai-sess-empty">尚无地址书签</div>
+                </div>
+              </div>
+            </aside>
+
+            <!-- Right Pane: Streaming Reverse-Engineering AI Chat & Agent Console -->
+            <div class="ai-chat-pane">
+              <div class="ai-chat-topbar">
+                <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap; min-width:0;">
+                  <span style="font-weight:700; color:#f8fafc;">🤖</span>
+                  <span id="lbl-ai-session-title" class="ai-session-title-badge" title="当前会话标题">新会话</span>
+                  <button id="btn-ai-rename-session" class="btn btn-xs" type="button" title="重命名当前会话">✏️</button>
+                  <button id="btn-ai-fork-session" class="btn btn-xs" type="button" title="基于当前对话创建独立分支会话">🌿 分支</button>
+                  <select id="sel-ai-profile" class="input-text mono" style="padding:3px 7px; font-size:11.5px; max-width:195px;" title="快速切换已配置的 LLM 模型"></select>
+                  <button id="btn-ai-open-cfg" class="btn btn-xs">⚙️ 配置模型</button>
+                </div>
+                <div style="display:flex; align-items:center; gap:5px;">
+                  <button id="btn-ai-export" class="btn btn-xs" title="将当前会话记录导出为 Markdown 报告">📥 导出</button>
+                  <button id="btn-ai-clear" class="btn btn-xs" title="开启空白草稿会话（原历史会话保留在左侧列表）">➕ 新会话</button>
+                </div>
+              </div>
+
+              <div class="ai-chips" id="ai-quick-chips">
+                <button class="ai-chip" data-chip="summary">📊 一键汇总核心业务逻辑</button>
+                <button class="ai-chip" data-chip="auth">🔐 梳理鉴权与联网校验流程</button>
+                <button class="ai-chip" data-chip="vm">🧩 定位关键 VM 函数与虚表</button>
+                <button class="ai-chip" data-chip="hook">🎯 生成动态 Hook 切入方案</button>
+                <button class="ai-chip" data-chip="ttd" title="让内置 AI 结合工程驱动与 .run 录像，自主探测汇点并生成/执行 WinDbg TTD 反向时间切片与硬件防蓝屏审计">⏪ TTD 动态溯源与硬件审计</button>
+                <button class="ai-chip" data-chip="diag">🩺 诊断分析盲区与建议</button>
+              </div>
+
+              <div class="ai-feed-wrap">
+                <div id="ai-chat-feed" class="ai-chat-feed">
+                  <div class="ai-welcome" id="ai-welcome-box">
+                    <div style="font-size:15px; font-weight:700; color:#f8fafc; margin-bottom:6px;">欢迎使用 VMPLens 内置分析助手（零依赖原生多协议 Copilot）</div>
+                    <div style="font-size:12.5px; color:var(--text-secondary); line-height:1.6;">
+                      左侧已自动汇总当前样本的 <code>AI_CONTEXT.md</code>、分诊函数、运行态解密字符串、原生反混淆汇编与反编译伪 C。<br/>
+                      直连 <b>OpenAI 兼容 / Anthropic Messages / Google Gemini</b> 流式协议，直接共享后台隔离 Worker 热缓存（毫秒级调用反汇编、Unicorn+Z3 伪 C 反编译、快照检索与 TTD 时间旅行溯源）。<br/>
+                      默认采用最小权限 <b>🔍 只读分析</b>；如需一站式完成原生 Hook 编译与受控动态弹窗探测，可切换为 <b>⚡ 分析 + 本地验证</b>，或使用外部 Agent 连接独立 <code>vmplens.mcp_server</code>。
+                    </div>
+                  </div>
+                </div>
+                <button id="btn-ai-scroll-bottom" class="btn btn-xs ai-scroll-bottom-btn hidden" type="button">↓ 有新输出，回到底部</button>
+              </div>
+
+              <div class="ai-composer">
+                <div class="ai-composer-bar">
+                  <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+                    <select id="sel-ai-exec-mode" class="input-text ai-exec-select read-only" title="选择工具权限边界：只读分析仅开放静态/反编译/快照/TTD查询工具；分析+本地验证额外开放 MSVC 编译、受控动态探针与 TTD 录制">
+                      <option value="read_only" selected>🔍 只读分析（仅分析与查询工具）</option>
+                      <option value="exec">⚡ 分析 + 本地验证（含编译与动态探针）</option>
+                    </select>
+                    <label class="ai-agent-toggle" title="启用后允许助手按需调用内置逆向分析工具（取消勾选则仅基于汇总上下文快速作答）">
+                      <input id="chk-ai-agent-tools" type="checkbox" checked />
+                      <span>🔧 启用内置分析工具</span>
+                    </label>
+                  </div>
+                  <span id="lbl-ai-stream-status" class="pill mono">就绪</span>
+                </div>
+                <div class="ai-composer-row">
+                  <textarea id="inp-ai-prompt" class="input-text ai-textarea" rows="3" placeholder="直接输入自然语言需求，例如：帮我用 TTD 追查弹窗报错里的 39 是从哪诞生的 / 分析某 RVA 业务逻辑（Ctrl+Enter 发送）..."></textarea>
+                  <div class="ai-composer-btns">
+                    <button id="btn-ai-send" class="btn btn-primary" style="justify-content:center;">🚀 发送</button>
+                    <button id="btn-ai-stop" class="btn btn-danger hidden" style="justify-content:center;">⏹ 停止</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Collapsible Streaming Background Console Drawer -->
+    <footer class="log-drawer">
+      <div id="log-drawer-toggle" class="log-drawer-hdr">
+        <span>📡 后台子进程实时任务流日志（点击折叠/展开 — 所有分析均在隔离进程运行，主界面永不阻塞）</span>
+        <span id="lbl-log-count" class="mono">0 lines ▲</span>
+      </div>
+      <div id="log-drawer-body" class="log-drawer-body hidden"></div>
+    </footer>
+  </div>
+
+  <!-- Modal: Project Workspace & History Manager (v1.9) -->
+  <div id="modal-projects" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="proj-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="proj-modal-title" style="margin:0; font-size:15px; color:#f8fafc;">📁 项目管理与历史工作区</h3>
+          <div style="font-size:11.5px; color:var(--text-secondary); margin-top:2px;">
+            每个项目独立保存目标 PE / Dump 路径、Tab 分析快照（分诊/交叉引用/Diff/反编译/反汇编）、分析笔记与全部 AI 会话记录；重启或切换无缝衔接。
+          </div>
+        </div>
+        <button id="btn-close-proj-modal" class="btn btn-xs" type="button">✖ 关闭</button>
+      </div>
+
+      <div class="llm-modal-grid">
+        <!-- Left: Search, Create/Import & Project List -->
+        <div class="llm-modal-sidebar">
+          <div style="display:flex; gap:5px; margin-bottom:6px;">
+            <button id="btn-proj-new" class="btn btn-primary btn-xs" style="flex:1; justify-content:center;" type="button">➕ 新建项目</button>
+            <button id="btn-proj-import" class="btn btn-xs" type="button" title="导入便携项目 JSON 包">📤 导入</button>
+            <input id="file-proj-import" type="file" accept=".json,application/json" class="hidden" />
+          </div>
+          <div style="display:flex; gap:6px; align-items:center; margin-bottom:8px;">
+            <input id="inp-proj-search" class="input-text" style="flex:1; min-width:0; font-size:11.5px;" type="text" placeholder="🔎 搜索项目名、PE、标签..." />
+            <label style="display:flex; align-items:center; gap:3px; font-size:11px; color:var(--text-secondary); cursor:pointer; white-space:nowrap;">
+              <input id="chk-proj-pinned" type="checkbox" />
+              <span>📌</span>
+            </label>
+          </div>
+          <div id="proj-list-host" class="llm-profile-list"></div>
+          <div id="lbl-workspace-path" class="mono" style="margin-top:auto; padding-top:8px; font-size:10.5px; color:var(--text-muted); word-break:break-all;"></div>
+        </div>
+
+        <!-- Right: Selected Project Details, Snapshots & Sessions -->
+        <div class="llm-modal-form">
+          <div class="llm-form-row2">
+            <div>
+              <label class="llm-field-lbl" for="inp-proj-name">项目名称</label>
+              <input id="inp-proj-name" class="input-text" style="width:100%;" type="text" placeholder="如 target.exe — 联网鉴权逆向" />
+            </div>
+            <div>
+              <label class="llm-field-lbl" for="inp-proj-tags">标签（逗号分隔）</label>
+              <div style="display:flex; gap:6px; align-items:center;">
+                <input id="inp-proj-tags" class="input-text" style="flex:1; min-width:0;" type="text" placeholder="VMP3.8, 鉴权, WinHTTP" />
+                <label style="display:flex; align-items:center; gap:4px; font-size:11.5px; cursor:pointer; white-space:nowrap;">
+                  <input id="chk-proj-form-pinned" type="checkbox" />
+                  <span>📌 置顶</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="llm-form-row1">
+            <label class="llm-field-lbl" for="inp-proj-desc">项目简介 / 阶段目标</label>
+            <input id="inp-proj-desc" class="input-text" style="width:100%;" type="text" placeholder="简述该逆向专题的研究目标或进度..." />
+          </div>
+
+          <div class="llm-form-row1">
+            <label class="llm-field-lbl" for="inp-proj-pe">目标 PE 文件路径</label>
+            <div style="display:flex; gap:5px;">
+              <input id="inp-proj-pe" class="input-text mono" style="flex:1; min-width:0;" type="text" placeholder="例如 C:\samples\target.exe" />
+              <button id="btn-proj-pick-pe" class="btn btn-xs" type="button">📂 选择 PE</button>
+            </div>
+          </div>
+
+          <div class="llm-form-row2">
+            <div>
+              <label class="llm-field-lbl" for="inp-proj-image">运行态 Dump (image.bin，可选)</label>
+              <div style="display:flex; gap:5px;">
+                <input id="inp-proj-image" class="input-text mono" style="flex:1; min-width:0;" type="text" placeholder="可选 image.bin 路径" />
+                <button id="btn-proj-pick-img" class="btn btn-xs" type="button">📂</button>
+              </div>
+            </div>
+            <div>
+              <label class="llm-field-lbl" for="inp-proj-outdir">分析产物目录 (vmplens_out_*，可选)</label>
+              <input id="inp-proj-outdir" class="input-text mono" style="width:100%;" type="text" placeholder="留空自动发现" />
+            </div>
+          </div>
+
+          <div class="proj-subcard">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:5px;">
+              <span style="font-size:11.5px; font-weight:700; color:#93c5fd;">🧩 工程内目标模块与依赖（.sys 驱动 / .dll / .exe / 资料）</span>
+              <div style="display:flex; gap:5px;">
+                <button id="btn-proj-add-target" class="btn btn-xs" type="button">📂 添加驱动/模块</button>
+                <button id="btn-proj-manage-targets" class="btn btn-xs btn-primary" type="button">🧩 管理全部模块</button>
+              </div>
+            </div>
+            <div id="proj-targets-preview" style="display:flex; gap:5px; flex-wrap:wrap;"></div>
+          </div>
+
+          <div class="proj-subcard">
+            <div style="font-size:11.5px; font-weight:700; color:#93c5fd; margin-bottom:5px;">💾 已持久化的分析成果快照（打开项目时秒恢复，点击 × 可单清）</div>
+            <div id="proj-snapshots-box" style="display:flex; gap:5px; flex-wrap:wrap;"></div>
+          </div>
+
+          <div class="proj-subcard">
+            <div style="font-size:11.5px; font-weight:700; color:#93c5fd; margin-bottom:5px;">💬 该项目历史 AI 会话（点击可直达该会话继续工作）</div>
+            <div id="proj-sessions-preview" class="proj-sess-preview-list"></div>
+          </div>
+
+          <div id="proj-modal-banner" class="llm-test-banner hidden"></div>
+
+          <div class="llm-modal-actions">
+            <button id="btn-proj-delete" class="btn btn-danger btn-xs" type="button">🗑️ 删除项目</button>
+            <button id="btn-proj-export" class="btn btn-xs" type="button" title="导出零密钥便携 JSON 包（含笔记与全部会话）">📥 导出项目包</button>
+            <div style="display:flex; gap:8px; margin-left:auto;">
+              <button id="btn-proj-save" class="btn" type="button">💾 保存信息</button>
+              <button id="btn-proj-open" class="btn btn-primary" type="button">🚀 切换并打开此项目</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Multi-Profile LLM Configuration (DeepSeek / Gemini Native / OpenAI-Compat / Ollama) -->
+  <div id="modal-llm-config" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="llm-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="llm-modal-title" style="margin:0; font-size:15px; color:#f8fafc;">⚙️ 模型与 API 配置</h3>
+          <div style="font-size:11.5px; color:var(--text-secondary); margin-top:2px;">
+            零外部 SDK 依赖，原生直连 <code>OpenAI 兼容</code>、<code>Anthropic Messages</code> 与 <code>Google Gemini</code> 流式接口；API Key 仅保存在本机并自动脱敏。
+          </div>
+        </div>
+        <button id="btn-close-llm-modal" class="btn btn-xs">✖ 关闭</button>
+      </div>
+
+      <div class="llm-modal-grid">
+        <!-- Left: Preset Buttons & Saved Profiles -->
+        <div class="llm-modal-sidebar">
+          <div style="font-size:11.5px; font-weight:700; color:#93c5fd; margin-bottom:6px;">快速从模板新增配置：</div>
+          <div id="llm-preset-buttons" class="llm-preset-grid"></div>
+
+          <div style="font-size:11.5px; font-weight:700; color:#93c5fd; margin:12px 0 6px 0;">已保存的模型配置：</div>
+          <div id="llm-profile-list" class="llm-profile-list"></div>
+
+          <div id="lbl-llm-cfg-path" class="mono" style="margin-top:auto; padding-top:8px; font-size:10.5px; color:var(--text-muted); word-break:break-all;"></div>
+        </div>
+
+        <!-- Right: Selected Profile Editor -->
+        <div class="llm-modal-form">
+          <div class="llm-form-row2">
+            <div>
+              <label class="llm-field-lbl" for="inp-llm-name">配置名称</label>
+              <input id="inp-llm-name" class="input-text" style="width:100%;" type="text" placeholder="如 DeepSeek · Chat / Claude Sonnet" />
+            </div>
+            <div>
+              <label class="llm-field-lbl" for="inp-llm-id">配置 ID（唯一标识）</label>
+              <input id="inp-llm-id" class="input-text mono" style="width:100%;" type="text" placeholder="如 deepseek_chat" />
+            </div>
+          </div>
+
+          <div class="llm-form-row2">
+            <div>
+              <label class="llm-field-lbl" for="sel-llm-provider">接口协议 (Provider)</label>
+              <select id="sel-llm-provider" class="input-text mono" style="width:100%;">
+                <option value="openai_compat">openai_compat · OpenAI / DeepSeek / Ollama / 反代</option>
+                <option value="anthropic">anthropic · Claude / DeepSeek Anthropic 端点</option>
+                <option value="gemini_native">gemini_native · Google Gemini 原生接口</option>
+              </select>
+            </div>
+            <div>
+              <label class="llm-field-lbl" for="inp-llm-baseurl">Base URL</label>
+              <input id="inp-llm-baseurl" class="input-text mono" style="width:100%;" type="text" placeholder="https://api.deepseek.com/v1" />
+            </div>
+          </div>
+
+          <div class="llm-form-row2">
+            <div>
+              <label class="llm-field-lbl" for="inp-llm-apikey">API Key（留空保持已存密钥不变）</label>
+              <div style="display:flex; gap:5px;">
+                <input id="inp-llm-apikey" class="input-text mono" style="flex:1; min-width:0;" type="password" autocomplete="off" placeholder="输入新 API Key，或留空沿用已存密钥 / 环境变量" />
+                <button id="btn-toggle-llm-key" class="btn btn-xs" type="button" title="显示/隐藏输入框内容">👁️</button>
+                <button id="btn-clear-llm-key" class="btn btn-xs" type="button" title="清除本配置已保存的密钥">清空</button>
+              </div>
+              <div id="lbl-llm-key-status" class="mono" style="font-size:11px; color:var(--text-secondary); margin-top:3px;">当前密钥状态: -</div>
+            </div>
+            <div>
+              <label class="llm-field-lbl" for="inp-llm-keyenv">环境变量回退名（可选）</label>
+              <input id="inp-llm-keyenv" class="input-text mono" style="width:100%;" type="text" placeholder="DEEPSEEK_API_KEY" />
+            </div>
+          </div>
+
+          <div class="llm-form-row1">
+            <label class="llm-field-lbl" for="inp-llm-model">模型 ID（支持下拉选择或手动输入任意模型 ID）</label>
+            <input id="inp-llm-model" class="input-text mono" style="width:100%;" type="text" list="dl-llm-models" placeholder="如 deepseek-chat / deepseek-reasoner / claude-sonnet-4-20250514 / gemini-2.5-pro" />
+            <datalist id="dl-llm-models">
+              <option value="deepseek-chat"></option>
+              <option value="deepseek-reasoner"></option>
+              <option value="claude-sonnet-4-20250514"></option>
+              <option value="gemini-2.5-pro"></option>
+              <option value="gemini-2.5-flash"></option>
+              <option value="gpt-4.1"></option>
+              <option value="qwen2.5-coder:32b"></option>
+            </datalist>
+          </div>
+
+          <div class="llm-form-row3">
+            <div>
+              <label class="llm-field-lbl" for="inp-llm-maxtok">Max Tokens</label>
+              <input id="inp-llm-maxtok" class="input-text mono" style="width:100%;" type="number" step="1024" min="256" max="256000" value="8192" />
+            </div>
+            <div>
+              <label class="llm-field-lbl" for="inp-llm-timeout">超时 (秒)</label>
+              <input id="inp-llm-timeout" class="input-text mono" style="width:100%;" type="number" step="30" min="15" max="1800" value="180" />
+            </div>
+            <div>
+              <label class="llm-field-lbl" for="sel-llm-effort">推理强度 (reasoning_effort)</label>
+              <select id="sel-llm-effort" class="input-text mono" style="width:100%;">
+                <option value="">默认（跟随模型）</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="max">max</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="llm-form-row1">
+            <label class="llm-field-lbl" for="inp-llm-proxy">HTTP / HTTPS 代理地址（可选）</label>
+            <input id="inp-llm-proxy" class="input-text mono" style="width:100%;" type="text" placeholder="留空直连；例如 http://127.0.0.1:7890" />
+          </div>
+
+          <div id="llm-test-banner" class="llm-test-banner hidden"></div>
+
+          <div class="llm-modal-actions">
+            <button id="btn-llm-test" class="btn" type="button">🔌 测试连通性</button>
+            <div style="display:flex; gap:8px; margin-left:auto;">
+              <button id="btn-llm-save" class="btn" type="button">💾 仅保存</button>
+              <button id="btn-llm-save-active" class="btn btn-primary" type="button">✅ 保存并设为当前模型</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/cfg_graph.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

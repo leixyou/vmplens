@@ -32,11 +32,12 @@ from . import core
 
 _DEMANGLE_FN: Any = None
 _DEMANGLE_INIT = False
+_DEMANGLE_LOCK = threading.Lock()
 
 
 def demangle_msvc(sym: str) -> str:
     """Demangle an MSVC C++ decorated symbol (``?Func@Class@@...``) via ``dbghelp.dll``
-    when running on Windows, returning ``""`` if not decorated or unavailable."""
+    when running on Windows (thread-safe), returning ``""`` if not decorated or unavailable."""
     global _DEMANGLE_FN, _DEMANGLE_INIT
     if not sym:
         return ""
@@ -44,24 +45,25 @@ def demangle_msvc(sym: str) -> str:
     raw = sym.split("!", 1)[-1].split(" -> ", 1)[0].strip()
     if not raw.startswith("?"):
         return ""
-    if not _DEMANGLE_INIT:
-        _DEMANGLE_INIT = True
-        try:
-            dbg = ctypes.windll.dbghelp  # type: ignore[attr-defined]
-            fn = dbg.UnDecorateSymbolName
-            fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32]
-            fn.restype = ctypes.c_uint32
-            _DEMANGLE_FN = fn
-        except Exception:
-            _DEMANGLE_FN = None
-    if _DEMANGLE_FN is None:
-        return ""
-    buf = ctypes.create_string_buffer(512)
-    n = _DEMANGLE_FN(raw.encode("ascii", errors="ignore"), buf, 512, 0)
-    if n > 0:
-        out = buf.value.decode("utf-8", errors="replace")
-        if out and out != raw:
-            return out
+    with _DEMANGLE_LOCK:
+        if not _DEMANGLE_INIT:
+            _DEMANGLE_INIT = True
+            try:
+                dbg = ctypes.windll.dbghelp  # type: ignore[attr-defined]
+                fn = dbg.UnDecorateSymbolName
+                fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32]
+                fn.restype = ctypes.c_uint32
+                _DEMANGLE_FN = fn
+            except Exception:
+                _DEMANGLE_FN = None
+        if _DEMANGLE_FN is None:
+            return ""
+        buf = ctypes.create_string_buffer(512)
+        n = _DEMANGLE_FN(raw.encode("ascii", errors="ignore"), buf, 512, 0)
+        if n > 0:
+            out = buf.value.decode("utf-8", errors="replace")
+            if out and out != raw:
+                return out
     return ""
 
 
@@ -71,6 +73,14 @@ _KNOWN_SYSTEM_DLLS = frozenset({
     "ole32.dll", "oleaut32.dll", "shell32.dll", "setupapi.dll", "ws2_32.dll",
     "rpcrt4.dll", "combase.dll", "sechost.dll", "win32u.dll", "imm32.dll",
     "uxtheme.dll", "crypt32.dll", "version.dll", "shlwapi.dll", "comdlg32.dll",
+})
+
+_WRAPPER_HINT_DLLS = frozenset({
+    "user32.dll", "kernel32.dll", "kernelbase.dll", "advapi32.dll",
+    "winhttp.dll", "wininet.dll", "shell32.dll", "comdlg32.dll",
+    "comctl32.dll", "gdi32.dll", "crypt32.dll", "ws2_32.dll",
+    "shlwapi.dll", "ole32.dll", "oleaut32.dll", "ntdll.dll",
+    "ucrtbase.dll", "msvcrt.dll",
 })
 
 
@@ -139,6 +149,7 @@ class LoadedModule:
     forwarders: dict[int, str] = field(default_factory=dict)
     imports: dict[int, tuple[str, str]] = field(default_factory=dict)
     raw: bytes = b""
+    ordinal_hints: dict[int, str] = field(default_factory=dict)
 
     def read_rva(self, rva: int, n: int) -> bytes | None:
         if rva < 0 or n < 0:
@@ -186,7 +197,9 @@ class SymbolAuthority:
                 self.sys_dirs.append(sysroot / "System32")
                 self.search_dirs.append(sysroot / "System32")
         self._cache: dict[str, LoadedModule | None] = {}
+        self._explicit_module_paths: dict[str, Path] = {}
         self._runtime_modules: list[tuple[int, str, Path | None]] = []
+        self._runtime_module_sizes: dict[tuple[int, str], int] = {}
         self._ordinal_maps: dict[str, dict[str, str]] = {}
         self._lock = threading.Lock()
         self.notes: list[str] = []
@@ -199,6 +212,32 @@ class SymbolAuthority:
             if ord_json.is_file():
                 self.load_ordinal_map(ord_json)
 
+    def add_search_dir(self, directory: str | Path, *, high_priority: bool = True) -> None:
+        """Register an additional DLL search directory (before SysWOW64/System32 by default)."""
+        d = Path(directory)
+        if not d.is_dir():
+            return
+        if d in self.sys_dirs:
+            if d not in self.search_dirs:
+                self.search_dirs.append(d)
+            return
+        if d in self.search_dirs:
+            if not high_priority:
+                return
+            self.search_dirs.remove(d)
+        if high_priority:
+            # Insert strictly before system directories so app-bundled DLLs (e.g. mfc140u.dll)
+            # are never shadowed by mismatched copies in SysWOW64/System32.
+            insert_idx = 0
+            for idx, cur_d in enumerate(self.search_dirs):
+                if cur_d in self.sys_dirs:
+                    insert_idx = idx
+                    break
+                insert_idx = idx + 1
+            self.search_dirs.insert(insert_idx, d)
+        else:
+            self.search_dirs.append(d)
+
     def _load_modules_json(self, mod_json: Path) -> None:
         import json
         try:
@@ -206,6 +245,7 @@ class SymbolAuthority:
         except Exception as exc:
             self.notes.append(f"failed to parse {mod_json}: {exc}")
             return
+        seen_rt = {(b, n.lower()) for b, n, _ in self._runtime_modules}
         for entry in items:
             if not isinstance(entry, dict):
                 continue
@@ -215,10 +255,27 @@ class SymbolAuthority:
             b_val = int(str(raw_b), 0) if isinstance(raw_b, str) else int(raw_b)
             m_name = entry.get("name") or Path(entry.get("path") or "").name
             m_path = Path(entry["path"]) if entry.get("path") else None
-            if m_path and m_path.parent.is_dir() and m_path.parent not in self.search_dirs:
-                self.search_dirs.append(m_path.parent)
+            raw_sz = entry.get("size") or entry.get("size_of_image")
+            m_size = int(str(raw_sz), 0) if raw_sz is not None else 0
+            if m_name and m_path:
+                m_low = m_name.lower()
+                if m_path.is_file():
+                    prev_p = self._explicit_module_paths.get(m_low)
+                    self._explicit_module_paths[m_low] = m_path
+                    if prev_p != m_path:
+                        with self._lock:
+                            cached = self._cache.get(m_low)
+                            if cached is None or cached.path != m_path:
+                                self._cache.pop(m_low, None)
+                if m_path.parent.is_dir():
+                    self.add_search_dir(m_path.parent, high_priority=True)
             if m_name and b_val:
-                self._runtime_modules.append((b_val, m_name, m_path))
+                key_rt = (b_val, m_name.lower())
+                if m_size > 0:
+                    self._runtime_module_sizes[key_rt] = m_size
+                if key_rt not in seen_rt:
+                    seen_rt.add(key_rt)
+                    self._runtime_modules.append((b_val, m_name, m_path))
         self._runtime_modules.sort(key=lambda x: x[0])
 
     @classmethod
@@ -305,14 +362,16 @@ class SymbolAuthority:
             mod = self.get_module(d_name)
             if mod is None or not mod.sizeofimage:
                 continue
-            all_rvas = set(mod.exports.keys()) | set(mod.forwarders.keys())
+            all_rvas = set(mod.exports.keys()) | {r for r in mod.forwarders.keys() if r > 0}
             if not all_rvas:
                 continue
             by_low16: dict[int, list[tuple[int, str]]] = {}
             for rva, sym in mod.exports.items():
-                by_low16.setdefault(rva & 0xFFFF, []).append((rva, sym))
+                if rva > 0:
+                    by_low16.setdefault(rva & 0xFFFF, []).append((rva, sym))
             for rva, sym in mod.forwarders.items():
-                by_low16.setdefault(rva & 0xFFFF, []).append((rva, sym))
+                if rva > 0:
+                    by_low16.setdefault(rva & 0xFFFF, []).append((rva, sym))
 
             base_to_vas: dict[int, set[int]] = {}
             base_to_explicit: dict[int, int] = {}
@@ -363,20 +422,36 @@ class SymbolAuthority:
     ) -> SymbolVerdict:
         return self.resolve_va(va, sample=sample, image=memory_image)
 
-    def _locate(self, module_name: str) -> Path | None:
+    def _locate_candidates(self, module_name: str) -> list[Path]:
         candidates = [module_name]
         if "." not in module_name:
             candidates.append(f"{module_name}.dll")
-        # Windows KnownDLLs are always loaded from SysWOW64/System32 by the OS loader,
-        # never overridden by stale redistributable copies in the application directory.
         is_known = any(c.lower() in _KNOWN_SYSTEM_DLLS for c in candidates)
+        found: list[Path] = []
+        seen: set[Path] = set()
+
+        def _add(p: Path | None) -> None:
+            if p is not None and p.is_file():
+                rp = p.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    found.append(p)
+
+        if not is_known:
+            for c in candidates:
+                _add(self._explicit_module_paths.get(c.lower()))
         dirs = (self.sys_dirs + [d for d in self.search_dirs if d not in self.sys_dirs]) if is_known else self.search_dirs
         for d in dirs:
             for c in candidates:
-                p = d / c
-                if p.is_file():
-                    return p
-        return None
+                _add(d / c)
+        if is_known:
+            for c in candidates:
+                _add(self._explicit_module_paths.get(c.lower()))
+        return found
+
+    def _locate(self, module_name: str) -> Path | None:
+        cands = self._locate_candidates(module_name)
+        return cands[0] if cands else None
 
     def get_module(self, module_name: str) -> LoadedModule | None:
         key = module_name.lower()
@@ -389,23 +464,40 @@ class SymbolAuthority:
         return mod
 
     def _load_module(self, module_name: str) -> LoadedModule | None:
-        path = self._locate(module_name)
-        if path is None:
+        cand_paths = self._locate_candidates(module_name)
+        if not cand_paths:
             self.notes.append(f"module not found: {module_name}")
             return None
-        try:
-            pe = lief.PE.parse(str(path))
-        except Exception as exc:
-            self.notes.append(f"lief parse failed for {path}: {exc}")
-            return None
-        if pe is None:
-            return None
 
-        machine_name = getattr(pe.header.machine, "name", str(pe.header.machine)).upper()
-        is_x64 = machine_name in ("AMD64", "X86_64")
-        mod_arch = core.Arch.X64 if is_x64 else core.Arch.X86
-        if mod_arch != self.arch:
-            self.notes.append(f"architecture mismatch for {path}: got {mod_arch.value}, expected {self.arch.value}")
+        pe = None
+        path: Path | None = None
+        mod_arch = self.arch
+        for cand_p in cand_paths:
+            try:
+                pe_try = lief.PE.parse(str(cand_p))
+            except Exception as exc:
+                self.notes.append(f"lief parse failed for {cand_p}: {exc}")
+                continue
+            if pe_try is None:
+                continue
+            machine_name = getattr(pe_try.header.machine, "name", str(pe_try.header.machine)).upper()
+            if machine_name in ("AMD64", "X86_64"):
+                cand_arch: core.Arch | None = core.Arch.X64
+            elif machine_name.startswith(("I386", "I486", "I586", "I686")):
+                cand_arch = core.Arch.X86
+            else:
+                cand_arch = None
+            if cand_arch != self.arch:
+                self.notes.append(
+                    f"architecture mismatch for {cand_p}: got {machine_name}, expected {self.arch.value}"
+                )
+                continue
+            pe = pe_try
+            path = cand_p
+            mod_arch = cand_arch
+            break
+
+        if pe is None or path is None:
             return None
 
         base = int(pe.optional_header.imagebase or 0)
@@ -428,12 +520,13 @@ class SymbolAuthority:
             exp = pe.get_export()
             if exp is not None:
                 for e in exp.entries:
-                    addr = int(e.address)
-                    rva = addr - base if addr >= base > 0 else addr
+                    # LIEF ExportEntry.address is already an RVA (never subtract imagebase!)
+                    rva = int(e.address)
                     nm = e.name or f"ord_{e.ordinal}"
                     if getattr(e, "is_forwarded", False):
-                        forwarders[rva] = nm
-                    else:
+                        if rva > 0:
+                            forwarders[rva] = nm
+                    elif rva > 0:
                         exports[rva] = nm
         except Exception:
             pass
@@ -443,10 +536,11 @@ class SymbolAuthority:
             for imp in pe.imports:
                 dll = imp.name or "<unknown>"
                 for entry in imp.entries:
-                    addr = int(entry.iat_address)
-                    iat_rva = addr - base if addr >= base > 0 else addr
+                    # LIEF ImportEntry.iat_address is already an RVA
+                    iat_rva = int(entry.iat_address)
                     fn = entry.name or f"ord_{entry.ordinal}"
-                    imports[iat_rva] = (dll, fn)
+                    if iat_rva > 0:
+                        imports[iat_rva] = (dll, fn)
         except Exception:
             pass
 
@@ -463,6 +557,96 @@ class SymbolAuthority:
             imports=imports,
             raw=path.read_bytes(),
         )
+
+    def _inspect_ordinal_wrapper_hint(self, mod: LoadedModule, rva: int) -> str:
+        """Lazy 1-hop empirical semantic hint for unnamed ordinal exports (e.g. ``mfc140u.dll!ord_N``).
+
+        Scans at most 12 instructions (following at most 1 unconditional internal ``jmp``):
+          - Detects ATL/MFC ``CStringData::Release`` destructor prologues (``mov r, [ecx/rcx];
+            sub/add r, 0x10/-0x10; jmp/lock ...``) -> ``[~CString_Release]``
+          - Detects direct ``call/jmp [IAT]`` to named OS/CRT APIs -> ``[-> DLL!ApiName]``
+        """
+        if rva in mod.ordinal_hints:
+            return mod.ordinal_hints[rva]
+
+        hint = ""
+        try:
+            md = core._md_for(mod.arch)
+            cur_rva = rva
+            remaining = 12
+            followed_jmp = False
+            saw_deref_this = False
+            saw_sub_10 = False
+
+            while remaining > 0 and 0 < cur_rva < (mod.sizeofimage or len(mod.raw)):
+                raw = mod.read_rva(cur_rva, 64)
+                if not raw:
+                    break
+                insns = list(md.disasm(raw, cur_rva))
+                if not insns:
+                    break
+                jumped = False
+                for ins in insns:
+                    if remaining <= 0:
+                        break
+                    remaining -= 1
+                    mn = ins.mnemonic.lower()
+                    ops = ins.op_str.lower().replace(" ", "")
+                    ib = bytes(ins.bytes)
+
+                    # 1. Check direct `call/jmp [IAT]` (`FF 15` / `FF 25`)
+                    if len(ib) >= 6 and ib[0] == 0xFF and ib[1] in (0x15, 0x25):
+                        if mod.arch is core.Arch.X64:
+                            rel = struct.unpack_from("<i", ib, 2)[0]
+                            iat_rva = (ins.address + ins.size + rel) & 0xFFFFFFFF
+                        else:
+                            imm = struct.unpack_from("<I", ib, 2)[0]
+                            iat_rva = (imm - mod.imagebase) & 0xFFFFFFFF
+                        imp_hit = mod.imports.get(iat_rva)
+                        if imp_hit:
+                            imp_dll, imp_fn = imp_hit
+                            if imp_fn and not imp_fn.startswith("ord_"):
+                                mapped_dll = _map_apiset_dll(imp_dll) or imp_dll
+                                if mapped_dll.lower() in _WRAPPER_HINT_DLLS:
+                                    hint = f"[-> {mapped_dll}!{imp_fn}]"
+                                    break
+
+                    # 2. Check ATL/MFC `CStringData::Release` (`mov reg, [ecx/rcx]; sub/add reg, 0x10/-0x10; jmp/lock`)
+                    if mn == "mov" and ("[ecx]" in ops or "[rcx]" in ops) and ops.split(",")[0] in ("ecx", "eax", "edx", "rcx", "rax", "rdx"):
+                        saw_deref_this = True
+                    if saw_deref_this and (
+                        (mn == "sub" and ops.endswith(",0x10"))
+                        or (mn == "add" and (ops.endswith(",-0x10") or ops.endswith(",0xfffffff0") or ops.endswith(",0xfffffffffffffff0")))
+                        or (mn == "lea" and "-0x10]" in ops)
+                    ):
+                        saw_sub_10 = True
+                    if saw_deref_this and saw_sub_10 and (
+                        mn in ("jmp", "call", "ret", "retn") or mn.startswith("lock")
+                    ):
+                        hint = "[~CString_Release]"
+                        break
+
+                    # 3. Follow at most 1 unconditional internal `jmp rel8/rel32`
+                    if mn == "jmp" and "[" not in ops and not followed_jmp:
+                        try:
+                            nxt = int(ins.op_str.strip(), 0)
+                            if 0 < nxt < (mod.sizeofimage or len(mod.raw)):
+                                followed_jmp = True
+                                cur_rva = nxt
+                                jumped = True
+                                break
+                        except ValueError:
+                            pass
+                        break
+                    if mn in ("ret", "retn", "int3", "ud2"):
+                        break
+                if hint or not jumped:
+                    break
+        except Exception:
+            hint = ""
+
+        mod.ordinal_hints[rva] = hint
+        return hint
 
     def resolve_rva(self, module_name: str, rva: int, max_hops: int = 4) -> SymbolVerdict:
         """Resolve ``module_name + rva`` via export table and up to ``max_hops`` thunk jumps."""
@@ -528,6 +712,10 @@ class SymbolAuthority:
 
             if exp_name:
                 full_sym, dem = self._enrich_symbol(mod_low, exp_name)
+                if exp_name.startswith("ord_") and not dem:
+                    hint = self._inspect_ordinal_wrapper_hint(mod, cur_rva)
+                    if hint:
+                        full_sym = f"{full_sym} {hint}"
                 return SymbolVerdict(
                     SymbolKind.EXPORT,
                     full_sym,
@@ -545,7 +733,13 @@ class SymbolAuthority:
                 continue
             break
 
-        return SymbolVerdict(SymbolKind.NO_SYMBOL, "", mod_low, rva, "no export or IAT thunk match")
+        return SymbolVerdict(
+            SymbolKind.NO_SYMBOL,
+            f"{mod_low}+0x{rva:X}",
+            mod_low,
+            rva,
+            "no export or IAT thunk match",
+        )
 
     def resolve_va(
         self,
@@ -557,7 +751,7 @@ class SymbolAuthority:
         if isinstance(image, core.RegionSetImage):
             owner = image.owner(va)
             if "+" in owner:
-                mod_name, off_str = owner.split("+", 1)
+                mod_name, off_str = owner.rsplit("+", 1)
                 try:
                     rva = int(off_str, 16)
                     return self.resolve_rva(mod_name, rva)
@@ -570,10 +764,25 @@ class SymbolAuthority:
             if idx >= 0:
                 m_base, m_name, _ = self._runtime_modules[idx]
                 rva_cand = va - m_base
+                mod_l = m_name.lower()
+                m_sz = self._runtime_module_sizes.get((m_base, mod_l), 0)
+                if self.host_name and mod_l == self.host_name:
+                    host_limit = m_sz or (sample.size_of_image if sample is not None else 0)
+                    if host_limit > 0 and rva_cand >= host_limit:
+                        rva_cand = -1
                 if 0 <= rva_cand < 0x10000000:
                     verdict = self.resolve_rva(m_name, rva_cand)
                     if verdict.kind not in (SymbolKind.OUT_OF_IMAGE, SymbolKind.MODULE_MISSING):
                         return verdict
+                    if verdict.kind is SymbolKind.MODULE_MISSING:
+                        if m_sz > 0 and rva_cand < m_sz:
+                            return SymbolVerdict(
+                                SymbolKind.MODULE_MISSING,
+                                f"{mod_l}+0x{rva_cand:X}",
+                                mod_l,
+                                rva_cand,
+                                "module not located on disk",
+                            )
         if sample is not None:
             eff_base = core.effective_image_base(image, sample)
             hi = max((s.end for s in sample.sections), default=0)

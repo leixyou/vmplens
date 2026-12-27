@@ -1,6 +1,6 @@
 # VMPLens
 
-**Static, concolic & decompilation framework for VMProtect-protected x86/x64 binaries (`v1.17.0`).**
+**Static, concolic & decompilation framework for VMProtect-protected x86/x64 binaries (`v1.18.0`).**
 
 VMPLens answers one question and refuses to overstate the answer:
 
@@ -43,7 +43,7 @@ vmplens dump target.exe --pid 4320 --with-minidump --out dump_out/
 1. **Pinpoint (`vmplens triage`, ~3 s)** — Resolves 3-hop `.text -> wrapper -> .vmp0` callers, weights rare APIs by IDF across 6 capability domains (zeroing CRT noise), and fuses `VM_SANDWICH_GATE` return-value checks, conditional C++ VMT callsites, strings, and Win32 IOCTL constants into ranked functions and `(vm_enter_rva, pushed_key)` entrypoints.
 2. **Converge (`vmplens correlate` / `diff` / `snapshot-script`)** — Maps raw WinDbg / x64dbg / Frida callstacks or JSONL traces onto static cross-references to find **Lowest Common Ancestor (LCA)** gates and Pass-vs-Fail divergence; diffs runtime dumps for materialised strings, `.data` flags, and RFC-4122 `GUID`s; and generates one-line Frida/WinDbg context-capture scripts.
 3. **Emulate & Unlock (`vmplens emulate`)** — Runs a hardened `Unicorn + Z3` micro-emulator with synthesized GDT + `TEB`/`PEB`/`_tls_array` + `0x7FFE0000` `KUSER_SHARED_DATA` (or native Windows `.dmp` Minidump mounting), built-in CRT/Win32 memory/string/conversion/`LastError` SimProcedures (`api_models.py`), deterministic offline JSON/TTD API mock replay (`--api-mocks`), dynamic `ntdll` SSN `syscall` emulation, WOW64 `0x33:` dual-Unicorn bridging, `fs:[0]` SEH / `.pdata` exception dispatch, full EFLAGS (`CF/ZF/SF/OF`) signed & unsigned relational condition recovery, loop-safe (>16-iteration) tracing, and multi-depth recursive Z3 concolic solving (`--max-branch-depth`) + chained `VJCC` Predicate Forcing across cryptographic barriers.
-4. **Decompile, Deobfuscate & Recompile (`vmplens decompile` / `vmplens deobfuscate`)** — Lifts virtual blocks, read-only mutated native/hybrid x86/x64 functions (`mutation.py`), or multi-trace WinDbg TTD execution slices (`merge_ttd_traces_to_vir`) into typed SSA IR (`VirFunction`), runs 6 compiler optimization passes (`mem2reg`, universal `VNOR`/`VNAND` & SiMBA algebraic MBA/opaque-predicate simplification over `Z_{2^bits}`, `SCCP` folding all 10 signed/unsigned relational `BR_COND` ops & evaporating `VCRC32` loops, store forwarding, `ADCE`, and `if/else`/`while` structuring), and emits **Structured Pseudo-C** (plus a **standalone `.devirt` PE** assembled via `Keystone` `jb/jbe/ja/jae/jl/jle/jg/jge` for virtualized functions).
+4. **Decompile, Deobfuscate, Type & Export (`vmplens decompile` / `vmplens deobfuscate` / `vmplens callgraph`)** — Lifts virtual blocks, read-only mutated native/hybrid x86/x64 functions (including static x86/x64 jump tables in `mutation.py`), or multi-trace WinDbg TTD execution slices (`merge_ttd_traces_to_vir`) into typed SSA IR (`VirFunction`), runs 6+ optimization passes (`mem2reg`, universal `VNOR`/`VNAND` & SiMBA algebraic MBA simplification, Known-Bits bitmask opaque-predicate pruning & `rol`/`ror`/`bswap`/magic-div compiler idioms, relational `SCCP`, store forwarding, `ADCE`, and dominator/`ipdom`-guided `if/else if`/`switch`/`while`/`do-while`/`break`/`continue`/`&&`/`||` structuring), infers 120+ Win32/CRT API types, C `struct`s, arrays, `.rdata` strings & `CTL_CODE` IOCTLs with PHI-free **De-SSA Pseudo-C** (`--typed`, `--de-ssa`), and exports strictly read-only **C99 `.h` headers + IDAPython / Ghidra / Binary Ninja / Markdown bundles** (`--export-dir`, plus `.devirt` PEs for virtualized functions).
 
 ---
 
@@ -57,9 +57,10 @@ vmplens dump target.exe --pid 4320 --with-minidump --out dump_out/
 | **5-Stage Semantic Engine & Z3** (`semantics.py`, `namer.py`) | Architecture-aware liveness slicing (preserving x64 `mov r32, r32` zero-ext), 4-variant import stub solver, 22 handler archetypes, merged-handler micro-op splitter (`split_merged_handler`), `SymExpr` AST, and optional Z3 bitvector solver |
 | **Static Virtual CFG Devirtualizer** (`devirt.py`) | Rolling-key `vtAdvanced`/`vtClassic` stepper across `rep movs` stack relocations and `VJMP` rotations, constant `rol`/`ror`/`shld`/`shrd` & carry-tracked `adc`/`sbb` lowering, full EFLAGS (`CF/ZF/SF/OF`) signed/unsigned relational `VJCC` recovery (`==, !=, <u, <=u, >u, >=u, <s, <=s, >s, >=s`), and Z3 relational Virtual CFG builder |
 | **Hardened Concolic Micro-Emulator & Semantic API Models** (`emulate.py`, `api_models.py`) | `Unicorn + Z3` sandbox with GDT/TEB/PEB/TLS/`KUSER_SHARED_DATA`, `.ecxr` Windows `.dmp` Minidump forensics, 50+ CRT/Win32 memory/string/UTF-16/`LastError` SimProcedures, deterministic offline JSON/TTD API mock replay (`ApiMockRegistry`, `extract_api_mocks_from_ttd`), dynamic `ntdll` SSN `syscall`s, WOW64 `0x33:` bridge, SEH/`.pdata` dispatch, loop-safe (>16-iteration) tracing, and multi-depth recursive BFS branch exploration (`max_branch_depth`) |
-| **Read-Only Mutation-Only Function Deobfuscator** (`mutation.py`) | Worklist CFG recovery across `.text`/`.vmp*` collapsing `jmp` spaghetti, `push imm; ret` & `roUseAsJmp` trampolines, PIC thunks, and VMP inline import stubs (skipping `1..4`B fake trailers), cross-block `chain_liveness` junk stripping, x86/x64 SSA lifting, SiMBA algebraic opaque-predicate pruning, and structured Pseudo-C emission |
-| **SiMBA Algebraic MBA Engine & 6-Pass SSA Optimizer** (`mba.py`, `optimizer.py`) | General bottom-up 1..4-variable linear & masked SiMBA solver over `Z_{2^bits}` (parallel bit-mask evaluation + subset Möbius inversion + optimal boolean synthesis + 12-vector carry soundness guard & `prove_mba_equiv_z3`), `VirFunction` SSA `mem2reg` (`PHI` insertion), two-sided MBA opaque-predicate & relational `SCCP` (`VCRC32` evaporation), store forwarding, `ADCE`, and `if/else`/`while` structuring |
-| **Dual-Backend Decompiler** (`codegen.py`) | Structured Pseudo-C emitter (unsigned & explicit signed `(int{bits}_t)` relational rendering, `__thiscall`/`__fastcall` prototype inference, expression inlining) + `Keystone` native x86/x64 recompiler (`je/jne/jb/jbe/ja/jae/jl/jle/jg/jge`) writing standalone `.devirt` PE copies for IDA / Ghidra `F5` |
+| **Read-Only Mutation-Only Function Deobfuscator** (`mutation.py`) | Worklist CFG recovery across `.text`/`.vmp*` collapsing `jmp` spaghetti, `push imm; ret` & `roUseAsJmp` trampolines, PIC thunks, VMP inline import stubs (skipping `1..4`B fake trailers), and bounded x86/x64 jump tables (`SWITCH`), cross-block `chain_liveness` junk stripping, x86/x64 SSA lifting, and structured Pseudo-C emission |
+| **SiMBA MBA Engine, Known-Bits & Dominator CFG Structurer** (`mba.py`, `optimizer.py`) | Bottom-up 1..4-var linear & masked SiMBA solver over `Z_{2^bits}` (Möbius inversion + 12-vector guard & `prove_mba_equiv_z3`), Known-Bits bitmask opaque-predicate pruning, `rol`/`ror`/`bswap`/Granlund-Montgomery `udiv_const` idioms, relational `SCCP`, `ADCE`, and Cooper-Harvey-Kennedy dominator/`ipdom` structuring (`if/else if`, early-exit guards, `while`/`do-while` `break`/`continue`, `&&`/`||`, `switch/case`) |
+| **Type/Struct/Array Inference & De-SSA Dual-Backend Codegen** (`typing_pass.py`, `codegen.py`) | 120+ Win32/NTDLL/CRT API prototype propagation, C `struct` layout/padding + VMT `this->vtable->slot` & strided `arr[idx]` array reconstruction, `.rdata` ASCII/UTF-16LE string & `NTSTATUS`/`CTL_CODE` IOCTL annotations, non-mutating PHI-free De-SSA Pseudo-C (`--typed`, `--de-ssa`), and `Keystone` `.devirt` PE recompiler |
+| **Unified Static Call-Graph & Read-Only IDE Exporters** (`query_ops.py`, `exporters.py`) | Cross-section static call-graph analyzer (Tarjan SCC recursion detection, leaf-first bottom-up decompilation order, shortest paths to API capability domains, quoted Mermaid `flowchart LR`) + strictly read-only C99 `.h` header, IDAPython, Ghidra, Binary Ninja, and Markdown/JSON dossier exporters |
 | **WinDbg TTD Multi-Trace CFG Lifter** (`ttd/trace_lifter.py`, `ttd/`) | Single- & multi-trace WinDbg TTD `.run` slicer (`merge_ttd_traces_to_vir`, `lift_multi_ttd_traces_to_pseudo_c`) reconstructing multi-block CFGs with `PHI` diamond joins, loop backedge compaction, and all 10 relational `jcc` terminators across multiple `.run` traces or `call_indices` |
 | **C++ VMT, MFC Message Maps, Callsite Matrix & Correlate** (`vmt.py`, `query_ops.py`, `xrefs.py`, `triage.py`, `correlate.py`) | 256-slot C++ VMT recovery + Base-vs-Derived slot diffing, MFC `AFX_MSGMAP` (`WM_COMMAND`/`BN_CLICKED`) routing table extraction, cross-section `.text` + `.vmp*` callsite argument/command-matrix sweeper, 3-hop caller attribution, IDF 6-domain triage, callstack LCA, and runtime dump diffing |
 
@@ -100,7 +101,7 @@ The built-in Copilot (`vmplens/ui/llm_transport.py` + `vmplens/ui/copilot_tools.
 
 ---
 
-## CLI Usage (`27` Subcommands)
+## CLI Usage (`28` Subcommands)
 
 ```bash
 # 0. One-click pipeline, zero-invasion runtime dump, minidump forensics, diagnostics, triage & full decompilation
@@ -115,8 +116,9 @@ vmplens correlate       target.exe --image dump.bin --trace stack.log --compare-
 vmplens diff            target.exe --image dump.bin --out out/diff.json
 vmplens snapshot-script target.exe --image dump.bin --top-triage 3 --backend frida --out out/cap.js
 vmplens emulate         target.exe --image dump.bin --at 0x146601 --minidump ctx.dmp --api-mocks mocks.json --max-branch-depth 4 --out out/emu.json
-vmplens decompile       target.exe --image dump.bin --top-triage 3 --api-mocks mocks.json --out-c out/top3.c --out-pe out/target_devirt.exe
-vmplens deobfuscate     target.exe --image dump.bin --at 0x1420 --out-c out/mut_1420.c --out out/mut_1420.json
+vmplens decompile       target.exe --image dump.bin --top-triage 3 --typed --export-dir out/bundle/ --out-c out/top3.c --out-pe out/target_devirt.exe
+vmplens deobfuscate     target.exe --image dump.bin --at 0x1420 --typed --export-dir out/mut_bundle/ --out-c out/mut_1420.c
+vmplens callgraph       target.exe --image dump.bin --domain HARDWARE_IO --out-mermaid out/cg.mmd --out out/cg.json
 
 # 1. Fingerprint, CFG & handler survey
 vmplens detect          target.exe --out out/detect.json
@@ -163,6 +165,7 @@ Exposed tool groups:
 ## Tests
 
 ```bash
+python -m pytest tests/test_v18_cfg_idioms.py tests/test_v18_typing_de_ssa.py tests/test_v18_exporters_callgraph.py -v
 python -m pytest tests/test_p2_api_models.py tests/test_p2_mutation.py -v
 python -m pytest tests/test_p0_mba.py tests/test_p0_concolic_flags.py tests/test_p0_ttd_multitrace.py -v
 python -m pytest tests/test_v115_forensics.py tests/test_llm_config.py tests/test_llm_copilot.py -v
@@ -177,47 +180,52 @@ python tests/test_acceptance.py --synthetic
 
 ```text
 vmplens/
-├── __init__.py     Public API exports (v1.17.0)
+├── __init__.py     Public API exports (v1.18.0)
 ├── dumper.py       Zero-invasion Win32 process memory, modules.json & Minidump dumper
 ├── pipeline.py     One-click end-to-end automated pipeline & SUMMARY.md report builder
 ├── core.py         Fingerprinting, entries, multi-VM discovery, chains, CFG, clustering, coverage
 ├── semantics.py    5-stage semantic engine: mechanisms, liveness, stub solver, SymExpr AST, lifter, Z3
 ├── mba.py          General SiMBA linear & masked MBA solver over Z_{2^bits} with 12-vector guard & Z3 proof
 ├── api_models.py   CRT & Win32 memory/string/UTF-16/LastError SimProcedures & offline TTD/JSON API mock replay
-├── mutation.py     Read-only CFG/trampoline/stub deobfuscator & 6-pass SSA Pseudo-C lifter for mutated functions
+├── mutation.py     Read-only CFG/trampoline/stub/jump-table deobfuscator & SSA lifter for mutated functions
 ├── devirt.py       Static rolling-key bytecode devirtualizer, EFLAGS relational VJCC & Virtual CFG builder
 ├── emulate.py      Hardened Unicorn+Z3 concolic micro-emulator, multi-depth BFS & .ecxr Minidump forensics
-├── optimizer.py    Typed SSA Virtual IR (VirFunction) & 6-pass SiMBA/VNAND/relational-SCCP/ADCE pipeline
-├── codegen.py      Structured Pseudo-C emitter & Keystone native x86/x64 recompiler (.devirt PE builder)
+├── optimizer.py    Typed SSA IR, SiMBA/Known-Bits/idiom passes & dominator/ipdom CFG structurer
+├── typing_pass.py  120+ Win32/CRT API type propagation, struct/array reconstruction & .rdata/IOCTL enrichment
+├── codegen.py      De-SSA & typed Structured Pseudo-C emitter + Keystone native x86/x64 .devirt PE builder
+├── exporters.py    Strictly read-only C99 .h header, IDAPython, Ghidra, Binary Ninja & Markdown bundle exporters
 ├── triage.py       IDF capability-domain scorer, VM-Sandwich gate detector & external hook recommender
 ├── correlate.py    Callstack LCA correlator, Pass/Fail trace differ & runtime dump string/GUID differ
 ├── namer.py        x86/x64 SymbolAuthority, ASLR base inference, KnownDLLs & MSVC C++ demangling
 ├── vmt.py          256-slot C++ VMT validator, Base-vs-Derived diffing, MFC AFX_MSGMAP & callsite scanner
 ├── xrefs.py        Multi-hop bidirectional API + native IAT + VM_ENTER + VMT + string/IOCTL xrefs
-├── query_ops.py    Shared memory, cross-section callgraph, callsite matrix, minidump & snapshot query ops
+├── query_ops.py    Memory, Tarjan-SCC static callgraph, callsite matrix, minidump & snapshot query ops
 ├── exec_tools.py   Host probing, isolated .vmplens_probes/ native builder & Job-Object dynamic prober
 ├── ttd/            WinDbg TTD time-travel slicing, multi-trace CFG merger & kernel MMIO forensics subpackage
 ├── ui/             Non-blocking Web Workbench, SQLite WorkspaceStore & zero-dep 3-protocol Copilot
-├── cli.py          Command-line interface (27 subcommands)
+├── cli.py          Command-line interface (28 subcommands)
 └── mcp_server.py   Standalone MCP v2 server (37 tools + LRU context cache + --selftest)
 docs/
 ├── report.md          Empirical measurements, rejected hypotheses, and architectural notes
 ├── design-notes.md    Classifier precedence rules and per-rule evidence trail
 └── runtime-tracing.md Debug-register scrubbing analysis and dynamic edge collection notes
 tests/
-├── test_p2_api_models.py     CRT/Win32 SimProcedures, stdcall/cdecl cleanup & offline JSON/TTD API mock replay tests
-├── test_p2_mutation.py       Read-only x86/x64 mutated CFG/trampoline/stub/opaque-predicate SSA deobfuscation tests
-├── test_p0_mba.py            SiMBA 1..4-var/masked MBA, relational SCCP, Pseudo-C & Keystone/Unicorn tests
-├── test_p0_concolic_flags.py EFLAGS relational recovery, recursive multi-depth concolic & loop-safe tests
-├── test_p0_ttd_multitrace.py Multi-trace TTD CFG merger, PHI diamond joins & loop compaction tests
-├── test_smoke.py             Deterministic unit tests across all static/concolic/SSA modules
-├── test_acceptance.py        End-to-end CLI pipeline verification
-├── test_v115_forensics.py    Minidump .ecxr/WOW64 TLS, callsite matrix, 256-slot VMT diff & MFC AFX_MSGMAP tests
-├── test_llm_config.py        Multi-protocol LLM config & v1-v5 migration tests
-├── test_llm_copilot.py       Real SSE 3-protocol transport, reasoning-signature replay & sandbox tests
-├── test_exec_tools.py        Native inline build & bounded dynamic probe tests
-├── test_ttd_addon.py         WinDbg TTD forensics & Copilot permission-tier tests
-└── test_ui_workbench.py      End-to-end Web Workbench, warm cache & workspace persistence tests
+├── test_v18_cfg_idioms.py          Dominator/ipdom structuring, Known-Bits, idioms & x86/x64 jump-table tests
+├── test_v18_typing_de_ssa.py       120+ API typing, struct/array/VMT recovery, .rdata/IOCTL & De-SSA C99 tests
+├── test_v18_exporters_callgraph.py Tarjan-SCC callgraph, Mermaid & strictly read-only C99/IDA/Ghidra/Binja tests
+├── test_p2_api_models.py           CRT/Win32 SimProcedures, stdcall/cdecl cleanup & offline API mock replay tests
+├── test_p2_mutation.py             Read-only x86/x64 mutated CFG/trampoline/stub/opaque-predicate SSA tests
+├── test_p0_mba.py                  SiMBA 1..4-var/masked MBA, relational SCCP, Pseudo-C & Keystone/Unicorn tests
+├── test_p0_concolic_flags.py       EFLAGS relational recovery, recursive multi-depth concolic & loop-safe tests
+├── test_p0_ttd_multitrace.py       Multi-trace TTD CFG merger, PHI diamond joins & loop compaction tests
+├── test_smoke.py                   Deterministic unit tests across all static/concolic/SSA modules
+├── test_acceptance.py              End-to-end CLI pipeline verification
+├── test_v115_forensics.py          Minidump .ecxr/WOW64 TLS, callsite matrix, 256-slot VMT diff & MFC tests
+├── test_llm_config.py              Multi-protocol LLM config & v1-v5 migration tests
+├── test_llm_copilot.py             Real SSE 3-protocol transport, reasoning-signature replay & sandbox tests
+├── test_exec_tools.py              Native inline build & bounded dynamic probe tests
+├── test_ttd_addon.py               WinDbg TTD forensics & Copilot permission-tier tests
+└── test_ui_workbench.py            End-to-end Web Workbench, warm cache & workspace persistence tests
 ```
 
 ---

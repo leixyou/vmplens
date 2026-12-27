@@ -117,9 +117,9 @@ def eval_rel_op_const(subop: str, lhs: int, rhs: int, bits: int) -> bool:
 
 @dataclass
 class VirInsn:
-    op: str          # ASSIGN, BINOP, UNOP, LOAD, STORE, CALL_EXT, CALL_VMT, PHI, BR_COND, JMP, RET
+    op: str          # ASSIGN, BINOP, UNOP, LOAD, STORE, CALL_EXT, CALL_VMT, INTRINSIC, PHI, BR_COND, SWITCH, JMP, RET
     dst: str | None = None
-    subop: str = ""  # +, -, *, ^, &, |, <<, >>, ==, !=, <u, <=u, >u, >=u, <s, <=s, >s, >=s, ~, neg
+    subop: str = ""  # +, -, *, ^, &, |, <<, >>, ==, !=, <u..>=s, ~, neg, rol, ror, bswap, udiv_const, sdiv_const, bitfield
     args: list[Any] = field(default_factory=list)
     bits: int = 32
     comment: str = ""
@@ -141,6 +141,10 @@ class VirInsn:
             for a in self.args[:2]:
                 if isinstance(a, str):
                     out.add(a)
+            return out
+        if self.op == "SWITCH":
+            if self.args and isinstance(self.args[0], str):
+                out.add(self.args[0])
             return out
         if self.op == "CALL_EXT":
             for a in self.args[1:]:
@@ -166,6 +170,9 @@ class VirInsn:
             return f"{self.dst} = {sym}{_fmt(self.args[0])}{cmt}"
         if self.op == "BINOP":
             return f"{self.dst} = {_fmt(self.args[0])} {self.subop} {_fmt(self.args[1])}{cmt}"
+        if self.op == "INTRINSIC":
+            i_args = ", ".join(_fmt(a) for a in self.args)
+            return f"{self.dst} = {self.subop}{self.bits}({i_args}){cmt}"
         if self.op == "LOAD":
             return f"{self.dst} = *(uint{self.bits}_t*)({_fmt(self.args[0])}){cmt}"
         if self.op == "STORE":
@@ -184,6 +191,12 @@ class VirInsn:
             return f"{self.dst} = phi({pairs}){cmt}"
         if self.op == "BR_COND":
             return f"if ({_fmt(self.args[0])} {normalize_rel_op(self.subop)} {_fmt(self.args[1])}) goto {self.args[2]} else goto {self.args[3]}{cmt}"
+        if self.op == "SWITCH":
+            scrut = _fmt(self.args[0]) if self.args else "0"
+            def_b = self.args[1] if len(self.args) > 1 else "?"
+            cases_s = "; ".join(f"case {_fmt(cv)}: goto {tb}" for cv, tb in self.args[2:])
+            body_s = f"{cases_s}; default: goto {def_b}" if cases_s else f"default: goto {def_b}"
+            return f"switch ({scrut}) {{ {body_s} }}{cmt}"
         if self.op == "JMP":
             return f"goto {self.args[0]}{cmt}"
         if self.op == "RET":
@@ -256,6 +269,12 @@ class VirFunction:
                     bmap[tgt].preds.append(b.block_id)
             elif last.op == "BR_COND" and len(last.args) >= 4:
                 for tgt in (str(last.args[2]), str(last.args[3])):
+                    if tgt in bmap and tgt not in b.succs:
+                        b.succs.append(tgt)
+                        bmap[tgt].preds.append(b.block_id)
+            elif last.op == "SWITCH" and len(last.args) >= 2:
+                cand_tgts = [str(tb) for _cv, tb in last.args[2:]] + [str(last.args[1])]
+                for tgt in cand_tgts:
                     if tgt in bmap and tgt not in b.succs:
                         b.succs.append(tgt)
                         bmap[tgt].preds.append(b.block_id)
@@ -1143,6 +1162,12 @@ def _pass1_promote_vregs_to_ssa(fn: VirFunction) -> None:
                     cur_env.get(ins.args[1], ins.args[1]) if isinstance(ins.args[1], str) else ins.args[1],
                     *ins.args[2:],
                 ]
+            elif ins.op == "SWITCH":
+                if ins.args:
+                    ins.args = [
+                        cur_env.get(ins.args[0], ins.args[0]) if isinstance(ins.args[0], str) else ins.args[0],
+                        *ins.args[1:],
+                    ]
             elif ins.op != "JMP":
                 ins.args = [cur_env.get(a, a) if isinstance(a, str) else a for a in ins.args]
 
@@ -1270,6 +1295,12 @@ def _pass2_fold_universal_and_mba(fn: VirFunction) -> None:
                 new_insns.append(VirInsn("CALL_VMT", dst=ins.dst, args=c_args, bits=ins.bits, comment=ins.comment))
                 if ins.dst:
                     env_sym[ins.dst] = semantics.SymVar(ins.dst, ins.bits)
+            elif ins.op == "INTRINSIC" and ins.dst:
+                op_w = max(ins.bits, fn.word_bits)
+                i_args = [bb.lower_sym(simplify_mba_and_universal(_op_to_sym(a, op_w))) for a in ins.args]
+                _flush_bb()
+                new_insns.append(VirInsn("INTRINSIC", dst=ins.dst, subop=ins.subop, args=i_args, bits=ins.bits, comment=ins.comment))
+                env_sym[ins.dst] = semantics.SymVar(ins.dst, ins.bits)
             elif ins.op == "BR_COND":
                 norm_op = normalize_rel_op(ins.subop)
                 lhs_s = simplify_mba_and_universal(_op_to_sym(ins.args[0], ins.bits))
@@ -1295,6 +1326,13 @@ def _pass2_fold_universal_and_mba(fn: VirFunction) -> None:
                     r_op = bb.lower_sym(rhs_s)
                 _flush_bb()
                 new_insns.append(VirInsn("BR_COND", dst=None, subop=norm_op, args=[l_op, r_op, ins.args[2], ins.args[3]], bits=ins.bits))
+            elif ins.op == "SWITCH" and len(ins.args) >= 2:
+                scrut_s = simplify_mba_and_universal(_op_to_sym(ins.args[0], ins.bits))
+                scrut_op = bb.lower_sym(scrut_s)
+                _flush_bb()
+                new_insns.append(
+                    VirInsn("SWITCH", dst=None, args=[scrut_op, ins.args[1], *ins.args[2:]], bits=ins.bits, comment=ins.comment)
+                )
             elif ins.op == "RET":
                 r_op = bb.lower_sym(simplify_mba_and_universal(_op_to_sym(ins.args[0], ins.bits))) if ins.args else 0
                 _flush_bb()
@@ -1318,7 +1356,7 @@ def _pass2_fold_universal_and_mba(fn: VirFunction) -> None:
                 used_elsewhere |= o_ins.uses()
         defined_here = {i.dst for i in new_insns if i.dst}
         term_tail: list[VirInsn] = []
-        if new_insns and new_insns[-1].op in ("JMP", "BR_COND", "RET"):
+        if new_insns and new_insns[-1].op in ("JMP", "BR_COND", "SWITCH", "RET"):
             term_tail.append(new_insns.pop())
         for v_nm, v_sym in env_sym.items():
             if v_nm in used_elsewhere and v_nm not in defined_here:
@@ -1327,6 +1365,683 @@ def _pass2_fold_universal_and_mba(fn: VirFunction) -> None:
                 new_insns.append(VirInsn("ASSIGN", dst=v_nm, args=[v_op], bits=fn.word_bits))
         new_insns.extend(term_tail)
         b.insns = new_insns
+
+
+# ---------------------------------------------------------------------------
+# Pass 2b: Known-Bits Abstract Domain & Compiler / Crypto Idiom Recognition
+# ---------------------------------------------------------------------------
+_KB_MASK64 = (1 << 64) - 1
+
+
+def _kb_lookup(
+    op: Any,
+    bits: int,
+    kb: dict[str, tuple[int, int]],
+    *,
+    entry_hi_zeros: int = 0,
+) -> tuple[int, int]:
+    w = max(1, min(64, int(bits)))
+    m = (1 << w) - 1
+    if isinstance(op, int):
+        v = op & m
+        return ((~v) & m, v)
+    if isinstance(op, str):
+        kz, ko = kb.get(op, (entry_hi_zeros, 0))
+        kz_m = kz & m
+        ko_m = (ko & m) & (~kz_m)
+        return (kz_m, ko_m)
+    return (0, 0)
+
+
+def _kb_xor(kz1: int, ko1: int, kz2: int, ko2: int, m: int) -> tuple[int, int]:
+    kz = ((kz1 & kz2) | (ko1 & ko2)) & m
+    ko = ((kz1 & ko2) | (ko1 & kz2)) & m
+    return (kz, ko & (~kz))
+
+
+def _kb_add_core(kz1: int, ko1: int, kz2: int, ko2: int, carry_in: int, bits: int) -> tuple[int, int]:
+    m = (1 << bits) - 1
+    u_min1, u_max1 = ko1 & m, (~kz1) & m
+    u_min2, u_max2 = ko2 & m, (~kz2) & m
+    sum_min = u_min1 + u_min2 + carry_in
+    sum_max = u_max1 + u_max2 + carry_in
+    carry_min = (sum_min ^ u_min1 ^ u_min2) & m
+    carry_max = (sum_max ^ u_max1 ^ u_max2) & m
+    carry_kz = (~carry_max) & m
+    carry_ko = carry_min & (~carry_kz) & m
+    kz_x, ko_x = _kb_xor(kz1, ko1, kz2, ko2, m)
+    return _kb_xor(kz_x, ko_x, carry_kz, carry_ko, m)
+
+
+def _eval_intrinsic_const(subop: str, int_args: list[int], bits: int) -> int | None:
+    w = max(1, int(bits))
+    mask = (1 << w) - 1
+    if subop == "rol" and len(int_args) == 2:
+        v = int_args[0] & mask
+        k = int_args[1] % w
+        return v if k == 0 else (((v << k) | (v >> (w - k))) & mask)
+    if subop == "ror" and len(int_args) == 2:
+        v = int_args[0] & mask
+        k = int_args[1] % w
+        return v if k == 0 else (((v >> k) | (v << (w - k))) & mask)
+    if subop == "bswap" and len(int_args) == 1:
+        v = int_args[0] & mask
+        n_b = max(2, w // 8)
+        out = 0
+        for i in range(n_b):
+            out |= ((v >> (8 * i)) & 0xFF) << (8 * (n_b - 1 - i))
+        return out & mask
+    if subop == "udiv_const" and len(int_args) == 2:
+        d = int_args[1] & mask
+        if d == 0:
+            return None
+        return ((int_args[0] & mask) // d) & mask
+    if subop == "sdiv_const" and len(int_args) == 2:
+        sign_b = 1 << (w - 1)
+        lu = int_args[0] & mask
+        ru = int_args[1] & mask
+        ls = (lu - (1 << w)) if (lu & sign_b) else lu
+        rs = (ru - (1 << w)) if (ru & sign_b) else ru
+        if rs == 0:
+            return None
+        q_abs = abs(ls) // abs(rs)
+        q_s = -q_abs if ((ls < 0) ^ (rs < 0)) else q_abs
+        return q_s & mask
+    if subop == "bitfield" and len(int_args) == 3:
+        v = int_args[0] & mask
+        lo, width = int_args[1], int_args[2]
+        if lo < 0 or width <= 0:
+            return 0
+        return ((v >> lo) & ((1 << width) - 1)) & mask
+    return None
+
+
+def _compute_known_bits(fn: VirFunction) -> dict[str, tuple[int, int]]:
+    """Compute forward Known-Bits ``(known_zero, known_one)`` per strict-SSA variable with loop widening."""
+    if not fn.blocks:
+        return {}
+    def_counts: dict[str, int] = {}
+    for b in fn.blocks:
+        for ins in b.insns:
+            if ins.dst:
+                def_counts[ins.dst] = def_counts.get(ins.dst, 0) + 1
+    strict_defs = {v for v, c in def_counts.items() if c == 1}
+    entry_hi_zeros = 0xFFFFFFFF00000000 if fn.word_bits == 32 else 0
+
+    kb: dict[str, tuple[int, int]] = {}
+    rpo = _compute_rpo(fn)
+
+    def _with_width(kz_w: int, ko_w: int, w: int) -> tuple[int, int]:
+        m = (1 << w) - 1
+        hi_z = _KB_MASK64 ^ m
+        kz_c = (kz_w & m) | hi_z
+        ko_c = (ko_w & m) & (~kz_c)
+        return (kz_c, ko_c)
+
+    def _tz(kz_w: int, w: int) -> int:
+        cnt_z = 0
+        while cnt_z < w and ((kz_w >> cnt_z) & 1):
+            cnt_z += 1
+        return cnt_z
+
+    for rnd in range(8):
+        changed = False
+        for b in rpo:
+            for ins in b.insns:
+                if not ins.dst:
+                    continue
+                if ins.dst not in strict_defs:
+                    if kb.get(ins.dst) != (0, 0):
+                        kb[ins.dst] = (0, 0)
+                        changed = True
+                    continue
+                w = max(1, min(64, int(ins.bits)))
+                m = (1 << w) - 1
+                new_kb: tuple[int, int] | None = None
+
+                if ins.op == "PHI":
+                    acc_kz: int | None = None
+                    acc_ko: int | None = None
+                    for _p, v in ins.args:
+                        if isinstance(v, str) and v in strict_defs and v not in kb:
+                            continue
+                        if isinstance(v, int):
+                            vv = v & m
+                            vkz, vko = _with_width((~vv) & m, vv, w)
+                        elif isinstance(v, str):
+                            vkz, vko = kb.get(v, (entry_hi_zeros, 0))
+                        else:
+                            vkz, vko = (0, 0)
+                        if acc_kz is None:
+                            acc_kz, acc_ko = vkz, vko
+                        else:
+                            acc_kz &= vkz
+                            acc_ko = (acc_ko or 0) & vko
+                    if acc_kz is None:
+                        continue
+                    new_kb = (acc_kz, (acc_ko or 0) & (~acc_kz))
+                    if rnd >= 6 and ins.dst in kb and kb[ins.dst] != new_kb:
+                        new_kb = (entry_hi_zeros if w <= 32 else 0, 0)
+                elif ins.op == "ASSIGN" and ins.args:
+                    a0 = ins.args[0]
+                    if isinstance(a0, str) and a0 in strict_defs and a0 not in kb:
+                        continue
+                    kz0, ko0 = _kb_lookup(a0, w, kb, entry_hi_zeros=entry_hi_zeros)
+                    new_kb = _with_width(kz0, ko0, w)
+                elif ins.op == "UNOP" and ins.args:
+                    a0 = ins.args[0]
+                    if isinstance(a0, str) and a0 in strict_defs and a0 not in kb:
+                        continue
+                    kz0, ko0 = _kb_lookup(a0, w, kb, entry_hi_zeros=entry_hi_zeros)
+                    if ins.subop == "~":
+                        new_kb = _with_width(ko0, kz0, w)
+                    else:
+                        # `-x == ~x + 1`
+                        kzn, kon = _kb_add_core(ko0, kz0, m, 0, 1, w)
+                        new_kb = _with_width(kzn, kon, w)
+                elif ins.op == "BINOP" and len(ins.args) >= 2:
+                    a0, a1 = ins.args[0], ins.args[1]
+                    if (isinstance(a0, str) and a0 in strict_defs and a0 not in kb) or (
+                        isinstance(a1, str) and a1 in strict_defs and a1 not in kb
+                    ):
+                        continue
+                    kz1, ko1 = _kb_lookup(a0, w, kb, entry_hi_zeros=entry_hi_zeros)
+                    kz2, ko2 = _kb_lookup(a1, w, kb, entry_hi_zeros=entry_hi_zeros)
+                    if ins.subop == "&":
+                        new_kb = _with_width(kz1 | kz2, ko1 & ko2, w)
+                    elif ins.subop == "|":
+                        new_kb = _with_width(kz1 & kz2, ko1 | ko2, w)
+                    elif ins.subop == "^":
+                        kzx, kox = _kb_xor(kz1, ko1, kz2, ko2, m)
+                        new_kb = _with_width(kzx, kox, w)
+                    elif ins.subop == "<<":
+                        if (kz2 | ko2) == m:
+                            sh_m = 63 if w > 32 else 31
+                            k = ko2 & sh_m
+                            if k >= w:
+                                new_kb = _with_width(m, 0, w)
+                            else:
+                                low_z = (1 << k) - 1
+                                new_kb = _with_width(((kz1 << k) & m) | low_z, (ko1 << k) & m, w)
+                        else:
+                            tz1 = _tz(kz1, w)
+                            new_kb = _with_width((1 << tz1) - 1, 0, w)
+                    elif ins.subop == ">>":
+                        if (kz2 | ko2) == m:
+                            sh_m = 63 if w > 32 else 31
+                            k = ko2 & sh_m
+                            if k >= w:
+                                new_kb = _with_width(m, 0, w)
+                            else:
+                                high_z = m ^ (m >> k)
+                                new_kb = _with_width((kz1 >> k) | high_z, ko1 >> k, w)
+                        else:
+                            u_max1 = (~kz1) & m
+                            bl = u_max1.bit_length()
+                            high_z = m ^ ((1 << bl) - 1) if bl < w else 0
+                            new_kb = _with_width(high_z, 0, w)
+                    elif ins.subop == "+":
+                        kza, koa = _kb_add_core(kz1, ko1, kz2, ko2, 0, w)
+                        new_kb = _with_width(kza, koa, w)
+                    elif ins.subop == "-":
+                        kzs, kos = _kb_add_core(kz1, ko1, ko2, kz2, 1, w)
+                        new_kb = _with_width(kzs, kos, w)
+                    elif ins.subop == "*":
+                        if (kz1 | ko1) == m and (kz2 | ko2) == m:
+                            p = (ko1 * ko2) & m
+                            new_kb = _with_width((~p) & m, p, w)
+                        else:
+                            tz_p = min(w, _tz(kz1, w) + _tz(kz2, w))
+                            low_z = (1 << tz_p) - 1
+                            u_max_p = ((~kz1) & m) * ((~kz2) & m)
+                            high_z = (m ^ ((1 << u_max_p.bit_length()) - 1)) if u_max_p < (1 << w) else 0
+                            new_kb = _with_width(low_z | high_z, 0, w)
+                    else:
+                        new_kb = _with_width(0, 0, w)
+                elif ins.op == "LOAD":
+                    new_kb = _with_width(0, 0, w)
+                elif ins.op == "INTRINSIC":
+                    if all(isinstance(a, int) for a in ins.args):
+                        cv = _eval_intrinsic_const(ins.subop, [int(a) for a in ins.args], w)
+                        if cv is not None:
+                            new_kb = _with_width((~cv) & m, cv, w)
+                    if new_kb is None:
+                        if ins.subop == "bitfield" and len(ins.args) == 3 and isinstance(ins.args[2], int):
+                            bf_w = max(0, min(w, int(ins.args[2])))
+                            bf_z = m ^ ((1 << bf_w) - 1)
+                            new_kb = _with_width(bf_z, 0, w)
+                        elif ins.subop == "udiv_const" and len(ins.args) == 2 and isinstance(ins.args[1], int) and ins.args[1] > 0:
+                            kz_n, _ = _kb_lookup(ins.args[0], w, kb, entry_hi_zeros=entry_hi_zeros)
+                            q_max = ((~kz_n) & m) // int(ins.args[1])
+                            q_z = m ^ ((1 << q_max.bit_length()) - 1) if q_max < (1 << w) else 0
+                            new_kb = _with_width(q_z, 0, w)
+                        else:
+                            new_kb = _with_width(0, 0, w)
+                else:
+                    # CALL_EXT / CALL_VMT: do not assume narrow return zero-extension if bits defaulted to 32 on x64
+                    new_kb = (entry_hi_zeros, 0)
+
+                if new_kb is not None and kb.get(ins.dst) != new_kb:
+                    kb[ins.dst] = new_kb
+                    changed = True
+        if not changed:
+            break
+
+    for v in strict_defs:
+        if v not in kb:
+            kb[v] = (entry_hi_zeros, 0)
+    return kb
+
+
+def _eval_rel_with_known_bits(
+    op: str,
+    l_op: Operand,
+    r_op: Operand,
+    bits: int,
+    kb: dict[str, tuple[int, int]],
+) -> bool | None:
+    """Prove a relational ``BR_COND`` ``True`` or ``False`` from Known-Bits intervals & bit conflicts."""
+    norm = normalize_rel_op(op)
+    w = max(1, min(64, int(bits)))
+    m = (1 << w) - 1
+    sign_b = 1 << (w - 1)
+    kz_l, ko_l = _kb_lookup(l_op, w, kb)
+    kz_r, ko_r = _kb_lookup(r_op, w, kb)
+
+    if (kz_l | ko_l) == m and (kz_r | ko_r) == m:
+        return eval_rel_op_const(norm, ko_l, ko_r, w)
+
+    # Provably conflicting bit positions (`1` on one side and `0` on the other)
+    has_bit_conflict = ((ko_l & kz_r) | (kz_l & ko_r)) != 0
+    if norm == "==":
+        if has_bit_conflict:
+            return False
+        return None
+    if norm == "!=":
+        if has_bit_conflict:
+            return True
+        return None
+
+    u_min_l, u_max_l = ko_l, (~kz_l) & m
+    u_min_r, u_max_r = ko_r, (~kz_r) & m
+    if norm == "<u":
+        if u_max_l < u_min_r:
+            return True
+        if u_min_l >= u_max_r:
+            return False
+        return None
+    if norm == "<=u":
+        if u_max_l <= u_min_r:
+            return True
+        if u_min_l > u_max_r:
+            return False
+        return None
+    if norm == ">u":
+        if u_min_l > u_max_r:
+            return True
+        if u_max_l <= u_min_r:
+            return False
+        return None
+    if norm == ">=u":
+        if u_min_l >= u_max_r:
+            return True
+        if u_max_l < u_min_r:
+            return False
+        return None
+
+    def _signed_bounds(kz: int, ko: int) -> tuple[int, int]:
+        low_m = sign_b - 1
+        if not (kz & sign_b):
+            s_min = (sign_b | (ko & low_m)) - (1 << w)
+        else:
+            s_min = ko & low_m
+        if not (ko & sign_b):
+            s_max = (~kz) & low_m
+        else:
+            s_max = (sign_b | ((~kz) & low_m)) - (1 << w)
+        return (s_min, s_max)
+
+    s_min_l, s_max_l = _signed_bounds(kz_l, ko_l)
+    s_min_r, s_max_r = _signed_bounds(kz_r, ko_r)
+    if norm == "<s":
+        if s_max_l < s_min_r:
+            return True
+        if s_min_l >= s_max_r:
+            return False
+    elif norm == "<=s":
+        if s_max_l <= s_min_r:
+            return True
+        if s_min_l > s_max_r:
+            return False
+    elif norm == ">s":
+        if s_min_l > s_max_r:
+            return True
+        if s_max_l <= s_min_r:
+            return False
+    elif norm == ">=s":
+        if s_min_l >= s_max_r:
+            return True
+        if s_max_l < s_min_r:
+            return False
+    return None
+
+
+def _try_match_bit_perm_idiom(
+    ins: VirInsn,
+    def_map: dict[str, VirInsn],
+    kb: dict[str, tuple[int, int]],
+    word_bits: int,
+) -> VirInsn | None:
+    """Recognize ``rol``, ``ror``, and ``bswap`` (16/32/64) via exact 64-lane bit-provenance tracking."""
+    if ins.op != "BINOP" or ins.subop not in ("|", "^", "+") or not ins.dst:
+        return None
+    entry_hi_zeros = 0xFFFFFFFF00000000 if word_bits == 32 else 0
+    memo: dict[str, tuple[str, tuple[int, ...], bool] | None] = {}
+
+    def _lane_map(op: Any, depth: int = 8) -> tuple[str, tuple[int, ...], bool] | None:
+        if not isinstance(op, str) or depth < 0:
+            return None
+        if op in memo:
+            return memo[op]
+        d_ins = def_map.get(op)
+        if d_ins is None or d_ins.op not in ("ASSIGN", "BINOP") or depth == 0:
+            kz_v, _ = kb.get(op, (entry_hi_zeros, 0))
+            lanes = tuple(-1 if ((kz_v >> i) & 1) else i for i in range(64))
+            res = (op, lanes, False)
+            memo[op] = res
+            return res
+
+        w = max(1, min(64, int(d_ins.bits)))
+        if d_ins.op == "ASSIGN" and d_ins.args:
+            sub = _lane_map(d_ins.args[0], depth - 1)
+            if sub is not None:
+                b_var, l_sub, h_mask = sub
+                lanes = tuple(l_sub[i] if i < w else -1 for i in range(64))
+                memo[op] = (b_var, lanes, h_mask)
+                return memo[op]
+
+        if d_ins.op == "BINOP" and len(d_ins.args) == 2:
+            a0, a1 = d_ins.args[0], d_ins.args[1]
+            sop = d_ins.subop
+            if sop == "&" and (isinstance(a0, int) ^ isinstance(a1, int)):
+                var_part = a1 if isinstance(a0, int) else a0
+                c_mask = int(a0 if isinstance(a0, int) else a1) & ((1 << w) - 1)
+                # Only unwrap `& mask` into `var_part` if `var_part` is a compound shift/or node,
+                # OR if `c_mask` is a byte/word width mask (`0xFF`, `0xFF00`, `0xFFFF`, `0xFFFFFFFF`, etc.)
+                sub = _lane_map(var_part, depth - 1)
+                if sub is not None:
+                    b_var, l_sub, _ = sub
+                    lanes = tuple(l_sub[i] if (i < w and ((c_mask >> i) & 1)) else -1 for i in range(64))
+                    memo[op] = (b_var, lanes, True)
+                    return memo[op]
+            elif sop == "<<" and isinstance(a1, int):
+                k = int(a1) & (63 if w > 32 else 31)
+                sub = _lane_map(a0, depth - 1)
+                if sub is not None and 0 <= k < w:
+                    b_var, l_sub, h_m = sub
+                    lanes = tuple(l_sub[i - k] if (k <= i < w) else -1 for i in range(64))
+                    memo[op] = (b_var, lanes, h_m)
+                    return memo[op]
+            elif sop == ">>" and isinstance(a1, int):
+                k = int(a1) & (63 if w > 32 else 31)
+                sub = _lane_map(a0, depth - 1)
+                if sub is not None and 0 <= k < w:
+                    b_var, l_sub, h_m = sub
+                    lanes = tuple(l_sub[i + k] if (0 <= i < w - k) else -1 for i in range(64))
+                    memo[op] = (b_var, lanes, h_m)
+                    return memo[op]
+            elif sop in ("|", "^", "+"):
+                s0 = _lane_map(a0, depth - 1)
+                s1 = _lane_map(a1, depth - 1)
+                if s0 is not None and s1 is not None and s0[0] == s1[0]:
+                    l0, l1 = s0[1], s1[1]
+                    if all(not (i < w and l0[i] != -1 and l1[i] != -1) for i in range(64)):
+                        lanes = tuple((l0[i] if l0[i] != -1 else l1[i]) if i < w else -1 for i in range(64))
+                        memo[op] = (s0[0], lanes, s0[2] or s1[2])
+                        return memo[op]
+
+        kz_v, _ = kb.get(op, (entry_hi_zeros, 0))
+        lanes_leaf = tuple(-1 if ((kz_v >> i) & 1) else i for i in range(64))
+        memo[op] = (op, lanes_leaf, False)
+        return memo[op]
+
+    top = _lane_map(ins.dst, 8)
+    if top is None or top[0] == ins.dst:
+        return None
+    base_var, lanes, saw_mask = top
+
+    # 1. Check `bswap` for W in (64, 32, 16)
+    for w_bs in (64, 32, 16):
+        if w_bs > ins.bits:
+            continue
+        if any(lanes[i] != -1 for i in range(w_bs, 64)):
+            continue
+        n_b = w_bs // 8
+        expected_bs = [8 * (n_b - 1 - (i // 8)) + (i % 8) for i in range(w_bs)]
+        if list(lanes[:w_bs]) == expected_bs:
+            # For 16-bit `(x << 8) | (x >> 8)`, prefer `bswap16` when explicit byte masks were used or `ins.bits > 16`
+            if w_bs == 16 and not saw_mask and ins.bits == 16:
+                pass
+            else:
+                return VirInsn("INTRINSIC", dst=ins.dst, subop="bswap", args=[base_var], bits=w_bs, comment=ins.comment)
+
+    # 2. Check `rol` / `ror` for W in (8, 16, 32, 64)
+    for w_rot in (8, 16, 32, 64):
+        if w_rot > ins.bits:
+            continue
+        if any(lanes[i] != -1 for i in range(w_rot, 64)):
+            continue
+        b0 = lanes[0]
+        if not (0 < b0 < w_rot):
+            continue
+        k_rol = w_rot - b0
+        if all(lanes[i] == ((i - k_rol) % w_rot) for i in range(w_rot)):
+            # Preserve written shift direction (`(x << k) | (x >> (W-k))` -> rol, `(x >> r) | (x << (W-r))` -> ror)
+            left_info = _lane_map(ins.args[0], 7)
+            if left_info is not None and left_info[1][0] == b0:
+                return VirInsn("INTRINSIC", dst=ins.dst, subop="ror", args=[base_var, b0], bits=w_rot, comment=ins.comment)
+            return VirInsn("INTRINSIC", dst=ins.dst, subop="rol", args=[base_var, k_rol], bits=w_rot, comment=ins.comment)
+
+    return None
+
+
+def _try_match_magic_udiv_idiom(
+    ins: VirInsn,
+    def_map: dict[str, VirInsn],
+    kb: dict[str, tuple[int, int]],
+    word_bits: int,
+) -> VirInsn | None:
+    """Recognize unsigned constant division by magic multiplier with exact Granlund-Montgomery width proof."""
+    if ins.op != "BINOP" or ins.subop != ">>" or not ins.dst or len(ins.args) != 2:
+        return None
+    if not isinstance(ins.args[1], int):
+        return None
+    entry_hi_zeros = 0xFFFFFFFF00000000 if word_bits == 32 else 0
+
+    def _unwrap_u32_mask(u_op: Operand) -> Operand:
+        if isinstance(u_op, str) and u_op in def_map:
+            di = def_map[u_op]
+            if di.op == "BINOP" and di.subop == "&" and len(di.args) == 2:
+                v_p = di.args[0] if di.args[1] == 0xFFFFFFFF else (di.args[1] if di.args[0] == 0xFFFFFFFF else None)
+                if isinstance(v_p, str):
+                    kz_vp, _ = _kb_lookup(v_p, 64, kb, entry_hi_zeros=entry_hi_zeros)
+                    if (kz_vp & 0xFFFFFFFF00000000) == 0xFFFFFFFF00000000:
+                        return v_p
+        return u_op
+
+    sh = int(ins.args[1])
+    src_op = ins.args[0]
+    if not isinstance(src_op, str) or src_op not in def_map:
+        return None
+    src_ins = def_map[src_op]
+
+    # Case 1: Direct `(u * M) >> s`
+    if src_ins.op == "BINOP" and src_ins.subop == "*" and len(src_ins.args) == 2:
+        a0, a1 = src_ins.args[0], src_ins.args[1]
+        if isinstance(a0, int) ^ isinstance(a1, int):
+            u_op = a1 if isinstance(a0, int) else a0
+            magic = int(a0 if isinstance(a0, int) else a1)
+            mul_w = max(1, min(64, int(src_ins.bits)))
+            mul_mask = (1 << mul_w) - 1
+            magic &= mul_mask
+            if magic > 1 and 0 < sh < mul_w:
+                kz_u, _ = _kb_lookup(u_op, mul_w, kb, entry_hi_zeros=entry_hi_zeros)
+                u_max = (~kz_u) & mul_mask
+                if u_max >= 2 and (u_max * magic) < (1 << mul_w):
+                    cand_d = ((1 << sh) + (magic // 2)) // magic
+                    for d in (cand_d - 1, cand_d, cand_d + 1):
+                        if 2 <= d <= u_max:
+                            e = magic * d - (1 << sh)
+                            if e >= 0:
+                                q_max = u_max // d
+                                ok = ((u_max * magic) >> sh) == q_max and (((d - 1) * magic) >> sh) == 0
+                                if ok and q_max >= 1:
+                                    u2 = q_max * d - 1
+                                    ok = ((u2 * magic) >> sh) == (q_max - 1)
+                                if ok:
+                                    out_bits = 32 if u_max <= 0xFFFFFFFF else ins.bits
+                                    clean_u = _unwrap_u32_mask(u_op) if out_bits == 32 else u_op
+                                    return VirInsn(
+                                        "INTRINSIC",
+                                        dst=ins.dst,
+                                        subop="udiv_const",
+                                        args=[clean_u, d],
+                                        bits=out_bits,
+                                        comment=ins.comment,
+                                    )
+
+    # Case 2: Granlund-Montgomery 32-bit overflow add-fixup `(((u - t) >> 1) + t) >> sh2` where `t = (u * M) >> 32`
+    if src_ins.op == "BINOP" and src_ins.subop == "+" and len(src_ins.args) == 2 and 1 <= sh <= 31:
+        for t_cand, half_cand in ((src_ins.args[0], src_ins.args[1]), (src_ins.args[1], src_ins.args[0])):
+            if not (isinstance(t_cand, str) and isinstance(half_cand, str)):
+                continue
+            t_ins = def_map.get(t_cand)
+            h_ins = def_map.get(half_cand)
+            if t_ins is None or h_ins is None:
+                continue
+            if not (t_ins.op == "BINOP" and t_ins.subop == ">>" and t_ins.args[1] == 32 and isinstance(t_ins.args[0], str)):
+                continue
+            if not (h_ins.op == "BINOP" and h_ins.subop == ">>" and h_ins.args[1] == 1 and isinstance(h_ins.args[0], str)):
+                continue
+            mul_ins = def_map.get(t_ins.args[0])
+            sub_ins = def_map.get(h_ins.args[0])
+            if mul_ins is None or sub_ins is None:
+                continue
+            if not (sub_ins.op == "BINOP" and sub_ins.subop == "-" and sub_ins.args[1] == t_cand):
+                continue
+            u_op = sub_ins.args[0]
+            if not (mul_ins.op == "BINOP" and mul_ins.subop == "*" and len(mul_ins.args) == 2):
+                continue
+            m0, m1 = mul_ins.args[0], mul_ins.args[1]
+            if not ((m0 == u_op and isinstance(m1, int)) or (m1 == u_op and isinstance(m0, int))):
+                continue
+            magic = int(m1 if m0 == u_op else m0) & 0xFFFFFFFF
+            mul_w = max(1, min(64, int(mul_ins.bits)))
+            kz_u, _ = _kb_lookup(u_op, mul_w, kb, entry_hi_zeros=entry_hi_zeros)
+            u_max = (~kz_u) & ((1 << mul_w) - 1)
+            if mul_w == 64 and 2 <= u_max <= 0xFFFFFFFF and 0 < magic < (1 << 32):
+                m_eff = (1 << 32) + magic
+                s_eff = 33 + sh
+                cand_d = ((1 << s_eff) + (m_eff // 2)) // m_eff
+                for d in (cand_d - 1, cand_d, cand_d + 1):
+                    if 2 <= d <= u_max:
+                        e = m_eff * d - (1 << s_eff)
+                        q_max = u_max // d
+                        if e > 0 and (e * q_max + m_eff * (d - 1)) < (1 << s_eff):
+                            def _eval_gm(uv: int) -> int:
+                                tv = (uv * magic) >> 32
+                                return (tv + ((uv - tv) >> 1)) >> sh
+
+                            test_pts = {0, d - 1, d, u_max, q_max * d}
+                            if q_max >= 1:
+                                test_pts.add(q_max * d - 1)
+                            if all(_eval_gm(pt) == (pt // d) for pt in test_pts if 0 <= pt <= u_max):
+                                clean_u = _unwrap_u32_mask(u_op)
+                                return VirInsn(
+                                    "INTRINSIC",
+                                    dst=ins.dst,
+                                    subop="udiv_const",
+                                    args=[clean_u, d],
+                                    bits=32,
+                                    comment=ins.comment,
+                                )
+    return None
+
+
+def _pass2b_known_bits_and_idioms(fn: VirFunction) -> None:
+    """Propagate Known-Bits, fold redundant bitmasks, and recognize rotate/bswap/magic-div idioms."""
+    if not fn.blocks:
+        return
+    kb = _compute_known_bits(fn)
+    entry_hi_zeros = 0xFFFFFFFF00000000 if fn.word_bits == 32 else 0
+
+    def_counts: dict[str, int] = {}
+    for b in fn.blocks:
+        for ins in b.insns:
+            if ins.dst:
+                def_counts[ins.dst] = def_counts.get(ins.dst, 0) + 1
+    def_map = {
+        ins.dst: ins
+        for b in fn.blocks
+        for ins in b.insns
+        if ins.dst and def_counts.get(ins.dst, 0) == 1
+    }
+
+    # 1. Recognize multi-instruction compiler / crypto idioms first (before sub-masks fold)
+    idiom_rewritten = False
+    for b in fn.blocks:
+        for idx, ins in enumerate(b.insns):
+            if not ins.dst or def_counts.get(ins.dst, 0) != 1:
+                continue
+            cand = _try_match_bit_perm_idiom(ins, def_map, kb, fn.word_bits)
+            if cand is None:
+                cand = _try_match_magic_udiv_idiom(ins, def_map, kb, fn.word_bits)
+            if cand is not None:
+                b.insns[idx] = cand
+                def_map[ins.dst] = cand
+                idiom_rewritten = True
+
+    if idiom_rewritten:
+        kb = _compute_known_bits(fn)
+
+    # 2. Fold fully-determined SSA defs and redundant `&` / `|` / `^` bitmasks using `kb`
+    for b in fn.blocks:
+        for ins in b.insns:
+            if not ins.dst or ins.op in ("LOAD", "CALL_EXT", "CALL_VMT"):
+                continue
+            w = max(1, min(64, int(ins.bits)))
+            m = (1 << w) - 1
+            if ins.dst in kb and ins.op != "ASSIGN":
+                kz_d, ko_d = kb[ins.dst]
+                if ((kz_d | ko_d) & m) == m:
+                    ins.op = "ASSIGN"
+                    ins.subop = ""
+                    ins.args = [ko_d & m]
+                    continue
+
+            if ins.op == "BINOP" and len(ins.args) == 2:
+                a0, a1 = ins.args[0], ins.args[1]
+                if ins.subop == "&" and (isinstance(a0, int) ^ isinstance(a1, int)):
+                    v_op = a1 if isinstance(a0, int) else a0
+                    c_m = int(a0 if isinstance(a0, int) else a1) & m
+                    kz_v, _ = _kb_lookup(v_op, w, kb, entry_hi_zeros=entry_hi_zeros)
+                    # Every bit cleared by `c_m` (`~c_m & m`) is ALREADY known zero in `v_op`!
+                    if (((~c_m) & m) & (~kz_v & m)) == 0:
+                        ins.op = "ASSIGN"
+                        ins.subop = ""
+                        ins.args = [v_op]
+                    elif (c_m & (~kz_v & m)) == 0:
+                        ins.op = "ASSIGN"
+                        ins.subop = ""
+                        ins.args = [0]
+                elif ins.subop == "|" and (isinstance(a0, int) ^ isinstance(a1, int)):
+                    v_op = a1 if isinstance(a0, int) else a0
+                    c_m = int(a0 if isinstance(a0, int) else a1) & m
+                    _, ko_v = _kb_lookup(v_op, w, kb, entry_hi_zeros=entry_hi_zeros)
+                    if (c_m & (~ko_v & m)) == 0:
+                        ins.op = "ASSIGN"
+                        ins.subop = ""
+                        ins.args = [v_op]
 
 
 def _pass3_sccp_constant_fold(fn: VirFunction) -> None:
@@ -1362,6 +2077,7 @@ def _pass3_sccp_constant_fold(fn: VirFunction) -> None:
             return cur
 
         cfg_modified = False
+        kb = _compute_known_bits(fn)
         for b in fn.blocks:
             for ins in b.insns:
                 if ins.op == "PHI":
@@ -1388,6 +2104,8 @@ def _pass3_sccp_constant_fold(fn: VirFunction) -> None:
                         cond_ok = eval_rel_op_const(ins.subop, l_v, r_v, ins.bits)
                     elif isinstance(l_v, str) and l_v == r_v:
                         cond_ok = ins.subop in ("==", "<=u", ">=u", "<=s", ">=s")
+                    else:
+                        cond_ok = _eval_rel_with_known_bits(ins.subop, l_v, r_v, ins.bits, kb)
                     if cond_ok is not None:
                         chosen = str(ins.args[2] if cond_ok else ins.args[3])
                         dropped = str(ins.args[3] if cond_ok else ins.args[2])
@@ -1398,13 +2116,42 @@ def _pass3_sccp_constant_fold(fn: VirFunction) -> None:
                         cfg_modified = True
                         if dropped != chosen:
                             fn.prune_phi_pred(dropped, b.block_id)
+                elif ins.op == "SWITCH" and len(ins.args) >= 2:
+                    sv = _subst(ins.args[0])
+                    if sv != ins.args[0]:
+                        ins.args[0] = sv
+                        changed = True
+                    const_sv: int | None = sv if isinstance(sv, int) else None
+                    if const_sv is None and isinstance(sv, str) and sv in kb:
+                        kz_s, ko_s = kb[sv]
+                        mask_s = (1 << ins.bits) - 1
+                        if ((kz_s | ko_s) & mask_s) == mask_s:
+                            const_sv = ko_s & mask_s
+                    if const_sv is not None:
+                        mask_s = (1 << ins.bits) - 1
+                        cv_norm = const_sv & mask_s
+                        def_bid = str(ins.args[1])
+                        all_tgts = {def_bid} | {str(tb) for _cv, tb in ins.args[2:]}
+                        chosen = def_bid
+                        for case_v, t_bid in ins.args[2:]:
+                            if (int(case_v) & mask_s) == cv_norm:
+                                chosen = str(t_bid)
+                                break
+                        ins.op = "JMP"
+                        ins.subop = ""
+                        ins.args = [chosen]
+                        changed = True
+                        cfg_modified = True
+                        for dt in all_tgts:
+                            if dt != chosen:
+                                fn.prune_phi_pred(dt, b.block_id)
                 elif ins.op != "JMP":
                     na = [_subst(a) for a in ins.args]
                     if na != ins.args:
                         ins.args = na
                         changed = True
 
-                # Evaluate constant BINOP / UNOP
+                # Evaluate constant BINOP / UNOP / INTRINSIC
                 if ins.op == "BINOP" and isinstance(ins.args[0], int) and isinstance(ins.args[1], int):
                     mask = (1 << ins.bits) - 1
                     sh_m = 63 if ins.bits > 32 else 31
@@ -1438,6 +2185,13 @@ def _pass3_sccp_constant_fold(fn: VirFunction) -> None:
                     ins.args = [((-v0) & mask) if ins.subop == "neg" else ((~v0) & mask)]
                     ins.subop = ""
                     changed = True
+                elif ins.op == "INTRINSIC" and ins.args and all(isinstance(a, int) for a in ins.args):
+                    ic = _eval_intrinsic_const(ins.subop, [int(a) for a in ins.args], ins.bits)
+                    if ic is not None:
+                        ins.op = "ASSIGN"
+                        ins.subop = ""
+                        ins.args = [ic]
+                        changed = True
 
         if cfg_modified:
             fn.recompute_cfg_links()
@@ -1521,6 +2275,9 @@ def _pass4_forward_memory_stores(fn: VirFunction) -> None:
                 elif ins.op == "BR_COND":
                     ins.args[0] = _subst_stk_var(ins.args[0])
                     ins.args[1] = _subst_stk_var(ins.args[1])
+                elif ins.op == "SWITCH":
+                    if ins.args:
+                        ins.args[0] = _subst_stk_var(ins.args[0])
                 else:
                     ins.args = [_subst_stk_var(a) for a in ins.args]
 
@@ -1647,7 +2404,7 @@ def _pass5_eliminate_dead_code(fn: VirFunction) -> None:
         fn.cleanup_dead_phi_preds()
 
     # 2. Fixed-point backward liveness of SSA defs + Dead Local-Stack Store Elimination
-    side_effect_ops = {"STORE", "CALL_EXT", "CALL_VMT", "BR_COND", "JMP", "RET"}
+    side_effect_ops = {"STORE", "CALL_EXT", "CALL_VMT", "BR_COND", "SWITCH", "JMP", "RET"}
     intervals = list(fn.stack_ranges or [(0x60000, 0x180000)])
     stk_var_re = re.compile(r"^stack_0x([0-9a-fA-F]+)$")
 
@@ -1745,8 +2502,321 @@ def _pass5_eliminate_dead_code(fn: VirFunction) -> None:
             b.insns = kept
 
 
+# ---------------------------------------------------------------------------
+# Pass 6: Dominators, Post-Dominators, Natural Loops & High-Level CFG Structurer
+# ---------------------------------------------------------------------------
+def _dominates(idom: dict[str, str | None], dom_bid: str, node_bid: str) -> bool:
+    if dom_bid == node_bid:
+        return True
+    cur: str | None = node_bid
+    seen: set[str] = set()
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        if cur == dom_bid:
+            return True
+        cur = idom.get(cur)
+    return False
+
+
+def _compute_dominators(fn: VirFunction) -> dict[str, str | None]:
+    """Compute forward immediate dominators ``idom[bid]`` via Cooper-Harvey-Kennedy iterative RPO."""
+    if not fn.blocks:
+        return {}
+    bmap = fn.block_map()
+    entry_id = fn.blocks[0].block_id
+    rpo_all = _compute_rpo(fn)
+
+    # Restrict to blocks reachable from `entry_id`
+    reach: set[str] = set()
+    stk = [entry_id]
+    while stk:
+        c = stk.pop()
+        if c in reach or c not in bmap:
+            continue
+        reach.add(c)
+        for s in bmap[c].succs:
+            if s not in reach:
+                stk.append(s)
+
+    rpo = [b for b in rpo_all if b.block_id in reach]
+    rpo_idx = {b.block_id: idx for idx, b in enumerate(rpo)}
+    idom_int: dict[str, str] = {entry_id: entry_id}
+
+    def _intersect(b1: str, b2: str) -> str:
+        f1, f2 = b1, b2
+        while f1 != f2:
+            while rpo_idx[f1] > rpo_idx[f2]:
+                f1 = idom_int[f1]
+            while rpo_idx[f2] > rpo_idx[f1]:
+                f2 = idom_int[f2]
+        return f1
+
+    changed = True
+    while changed:
+        changed = False
+        for b in rpo[1:]:
+            bid = b.block_id
+            init_preds = [p for p in b.preds if p in idom_int]
+            if not init_preds:
+                continue
+            new_idom = init_preds[0]
+            for p in init_preds[1:]:
+                new_idom = _intersect(p, new_idom)
+            if idom_int.get(bid) != new_idom:
+                idom_int[bid] = new_idom
+                changed = True
+
+    out: dict[str, str | None] = {}
+    for b in fn.blocks:
+        if b.block_id == entry_id or b.block_id not in idom_int:
+            out[b.block_id] = None
+        else:
+            out[b.block_id] = idom_int[b.block_id]
+    return out
+
+
+def _compute_post_dominators(fn: VirFunction) -> dict[str, str | None]:
+    """Compute immediate post-dominators ``ipdom[bid]`` on the reverse CFG with ``__virtual_exit__``."""
+    if not fn.blocks:
+        return {}
+    vexit = "__virtual_exit__"
+    bmap = fn.block_map()
+    all_ids = [b.block_id for b in fn.blocks]
+
+    # Forward edges + virtual exit edges from all 0-succ (`RET`) blocks
+    fwd_succs: dict[str, list[str]] = {b.block_id: list(b.succs) for b in fn.blocks}
+    fwd_succs[vexit] = []
+    for b in fn.blocks:
+        if not b.succs:
+            fwd_succs[b.block_id].append(vexit)
+
+    # Ensure infinite loops (closed SCCs with no exit) also connect to `vexit` so every node reaches `vexit`
+    rpo_fwd = [b.block_id for b in _compute_rpo(fn)]
+    while True:
+        rev_adj_tmp: dict[str, list[str]] = {nid: [] for nid in [*all_ids, vexit]}
+        for u_id, s_list in fwd_succs.items():
+            for v_id in s_list:
+                if v_id in rev_adj_tmp:
+                    rev_adj_tmp[v_id].append(u_id)
+        can_exit: set[str] = set()
+        q_e = [vexit]
+        while q_e:
+            cur_e = q_e.pop()
+            if cur_e in can_exit:
+                continue
+            can_exit.add(cur_e)
+            for p_e in rev_adj_tmp.get(cur_e, []):
+                if p_e not in can_exit:
+                    q_e.append(p_e)
+        missing = [bid for bid in reversed(rpo_fwd) if bid not in can_exit and bid in bmap]
+        if not missing:
+            rev_succs = rev_adj_tmp
+            break
+        fwd_succs[missing[0]].append(vexit)
+
+    # Reverse-CFG RPO starting from `vexit` (using `rev_succs` as edges in the reverse graph)
+    visited: set[str] = set()
+    post: list[str] = []
+
+    def _rev_dfs(start_id: str) -> None:
+        stack: list[tuple[str, int]] = [(start_id, 0)]
+        visited.add(start_id)
+        while stack:
+            nid, idx_s = stack[-1]
+            s_list = rev_succs.get(nid, [])
+            if idx_s < len(s_list):
+                stack[-1] = (nid, idx_s + 1)
+                nxt = s_list[idx_s]
+                if nxt not in visited:
+                    visited.add(nxt)
+                    stack.append((nxt, 0))
+            else:
+                stack.pop()
+                post.append(nid)
+
+    _rev_dfs(vexit)
+    rev_rpo = list(reversed(post))
+    rev_idx = {nid: i for i, nid in enumerate(rev_rpo)}
+    ipdom_int: dict[str, str] = {vexit: vexit}
+
+    def _intersect(b1: str, b2: str) -> str:
+        f1, f2 = b1, b2
+        while f1 != f2:
+            while rev_idx[f1] > rev_idx[f2]:
+                f1 = ipdom_int[f1]
+            while rev_idx[f2] > rev_idx[f1]:
+                f2 = ipdom_int[f2]
+        return f1
+
+    # Predecessors in reverse graph == `fwd_succs[nid]` in original CFG
+    changed = True
+    while changed:
+        changed = False
+        for nid in rev_rpo[1:]:
+            init_p = [s for s in fwd_succs.get(nid, []) if s in ipdom_int]
+            if not init_p:
+                continue
+            new_pdom = init_p[0]
+            for s in init_p[1:]:
+                new_pdom = _intersect(s, new_pdom)
+            if ipdom_int.get(nid) != new_pdom:
+                ipdom_int[nid] = new_pdom
+                changed = True
+
+    return {b.block_id: ipdom_int.get(b.block_id) for b in fn.blocks}
+
+
+def _find_natural_loops(fn: VirFunction, idom: dict[str, str | None]) -> dict[str, set[str]]:
+    """Identify natural loops ``{header_bid: set_of_loop_body_bids}`` from dominance backedges."""
+    bmap = fn.block_map()
+    loops: dict[str, set[str]] = {}
+    for b in fn.blocks:
+        for s in b.succs:
+            if s in bmap and _dominates(idom, s, b.block_id):
+                body = loops.setdefault(s, {s})
+                if b.block_id not in body:
+                    body.add(b.block_id)
+                    stk = [b.block_id]
+                    while stk:
+                        cur = stk.pop()
+                        for p in bmap[cur].preds:
+                            if p in bmap and p not in body and _dominates(idom, s, p):
+                                body.add(p)
+                                stk.append(p)
+    return loops
+
+
+def _negate_cond_expr(ce: dict[str, Any]) -> dict[str, Any]:
+    if ce.get("kind") == "logic":
+        return {
+            "kind": "logic",
+            "op": "||" if ce["op"] == "&&" else "&&",
+            "left": _negate_cond_expr(ce["left"]),
+            "right": _negate_cond_expr(ce["right"]),
+        }
+    return {
+        "kind": "cmp",
+        "lhs": ce["lhs"],
+        "op": negate_rel_op(str(ce["op"])),
+        "rhs": ce["rhs"],
+        "bits": int(ce.get("bits") or 32),
+    }
+
+
+def _format_cond_expr_text(ce: dict[str, Any]) -> str:
+    if ce.get("kind") == "logic":
+        return f"({_format_cond_expr_text(ce['left'])} {ce['op']} {_format_cond_expr_text(ce['right'])})"
+    return f"{ce['lhs']} {ce['op']} {ce['rhs']}"
+
+
+def _primary_cmp_fields(ce: dict[str, Any], default_bits: int) -> tuple[Any, str, Any, int]:
+    cur = ce
+    while cur.get("kind") == "logic":
+        cur = cur["left"]
+    return (
+        cur["lhs"],
+        normalize_rel_op(str(cur["op"])),
+        cur["rhs"],
+        int(cur.get("bits") or default_bits),
+    )
+
+
+def _coalesce_switch_bounds_guards(fn: VirFunction) -> None:
+    """Fold redundant compiler jump-table bounds checks (`if (x - base >u N) goto def else goto sw`) into `SWITCH`."""
+    merged = True
+    while merged:
+        merged = False
+        bmap = fn.block_map()
+        entry_id = fn.blocks[0].block_id if fn.blocks else None
+        def_map = {ins.dst: ins for b in fn.blocks for ins in b.insns if ins.dst}
+        for b in list(fn.blocks):
+            if not b.insns or b.insns[-1].op != "BR_COND":
+                continue
+            br = b.insns[-1]
+            t_id, f_id = str(br.args[2]), str(br.args[3])
+            for sw_bid, def_cand, sw_on_true in ((t_id, f_id, True), (f_id, t_id, False)):
+                if sw_bid == b.block_id or sw_bid == entry_id or sw_bid not in bmap:
+                    continue
+                sw_b = bmap[sw_bid]
+                if sw_b.preds != [b.block_id] or not sw_b.insns or sw_b.insns[-1].op != "SWITCH":
+                    continue
+                if not all(i.op in ("ASSIGN", "BINOP", "UNOP") for i in sw_b.insns[:-1]):
+                    continue
+                sw_ins = sw_b.insns[-1]
+                if len(sw_ins.args) < 2 or str(sw_ins.args[1]) != def_cand:
+                    continue
+                scrut = sw_ins.args[0]
+                lhs_br, rhs_br = br.args[0], br.args[1]
+                if not isinstance(rhs_br, int):
+                    continue
+                # Verify `lhs_br == scrut + bias` (either `lhs_br = scrut +/- c` or `scrut = lhs_br +/- c`)
+                bias: int | None = None
+                if lhs_br == scrut:
+                    bias = 0
+                elif isinstance(lhs_br, str) and lhs_br in def_map:
+                    di = def_map[lhs_br]
+                    if di.op == "BINOP" and di.subop in ("-", "+") and di.args[0] == scrut and isinstance(di.args[1], int):
+                        bias = -int(di.args[1]) if di.subop == "-" else int(di.args[1])
+                if bias is None and isinstance(scrut, str) and scrut in def_map:
+                    ds = def_map[scrut]
+                    if ds.op == "BINOP" and ds.subop in ("+", "-") and ds.args[0] == lhs_br and isinstance(ds.args[1], int):
+                        bias = -int(ds.args[1]) if ds.subop == "+" else int(ds.args[1])
+                if bias is None:
+                    continue
+                # Soundness proof: every case value in `sw_ins` MUST route through `sw_bid`, never `def_cand`!
+                all_cases_enter_sw = True
+                for cv, _tb in sw_ins.args[2:]:
+                    cond_v = eval_rel_op_const(br.subop, int(cv) + bias, int(rhs_br), br.bits)
+                    if cond_v != sw_on_true:
+                        all_cases_enter_sw = False
+                        break
+                if all_cases_enter_sw:
+                    fn.rewrite_phi_pred(sw_bid, b.block_id)
+                    b.insns.pop()  # drop `BR_COND`
+                    b.insns.extend(sw_b.insns)
+                    # Cancel `(orig - c) + c -> orig` on the merged `SWITCH` scrutinee if present
+                    merged_sw = b.insns[-1]
+                    sc_op = merged_sw.args[0]
+                    local_defs = {i.dst: i for i in b.insns if i.dst}
+                    if isinstance(sc_op, str) and sc_op in local_defs:
+                        d1 = local_defs[sc_op]
+                        if d1.op == "BINOP" and d1.subop in ("+", "-") and isinstance(d1.args[0], str) and isinstance(d1.args[1], int):
+                            d0 = local_defs.get(d1.args[0])
+                            if (
+                                d0 is not None
+                                and d0.op == "BINOP"
+                                and d0.subop in ("+", "-")
+                                and isinstance(d0.args[1], int)
+                                and d0.bits == d1.bits
+                            ):
+                                off0 = int(d0.args[1]) if d0.subop == "+" else -int(d0.args[1])
+                                off1 = int(d1.args[1]) if d1.subop == "+" else -int(d1.args[1])
+                                if ((off0 + off1) & ((1 << d1.bits) - 1)) == 0:
+                                    merged_sw.args[0] = d0.args[0]
+                    fn.blocks = [x for x in fn.blocks if x.block_id != sw_bid]
+                    fn.recompute_cfg_links()
+                    # Sweep dead local temps left over from the cancelled bounds-check bias
+                    used_all: set[str] = set()
+                    for blk_u in fn.blocks:
+                        for ins_u in blk_u.insns:
+                            used_all |= ins_u.uses()
+                    b.insns = [
+                        ins_b
+                        for ins_b in b.insns
+                        if ins_b.op in ("STORE", "CALL_EXT", "CALL_VMT", "BR_COND", "SWITCH", "JMP", "RET")
+                        or (ins_b.dst and ins_b.dst in used_all)
+                    ]
+                    merged = True
+                    break
+            if merged:
+                break
+
+
 def _pass6_structure_control_flow(fn: VirFunction) -> None:
-    """Coalesce linear single-entry/single-exit block chains (preserving PHIs) and recover structured AST."""
+    """Coalesce linear blocks and recover structured AST via dominators, post-dominators, and natural loops."""
+    # 0. Fold compiler bounds-guard `BR_COND` + `SWITCH` pairs
+    _coalesce_switch_bounds_guards(fn)
+
     # 1. Coalesce `A -> B` when `A` ends with `JMP B`, `B.preds == [A]`, and `B` is not entry
     merged = True
     while merged:
@@ -1761,7 +2831,6 @@ def _pass6_structure_control_flow(fn: VirFunction) -> None:
                 continue
             tgt_b = bmap[tgt_id]
             if tgt_b.preds == [b.block_id] and not any(i.op == "PHI" for i in tgt_b.insns):
-                # Rewrite downstream `PHI` predecessor references `(tgt_id, v)` -> `(b.block_id, v)` BEFORE removing `tgt_id`!
                 fn.rewrite_phi_pred(tgt_id, b.block_id)
                 b.insns.pop()  # drop `JMP tgt_id`
                 b.insns.extend(tgt_b.insns)
@@ -1770,98 +2839,620 @@ def _pass6_structure_control_flow(fn: VirFunction) -> None:
                 merged = True
                 break
 
-    # 2. Recover structured control-flow AST for Pseudo-C emission
+    if not fn.blocks:
+        fn.structured_ast = []
+        return
+
+    # 2. Compute Dominators, Post-Dominators, and Natural Loops (order-independent!)
     bmap = fn.block_map()
-    order_idx = {b.block_id: idx for idx, b in enumerate(fn.blocks)}
+    idom = _compute_dominators(fn)
+    ipdom = _compute_post_dominators(fn)
+    loops = _find_natural_loops(fn, idom)
+    vexit = "__virtual_exit__"
     emitted: set[str] = set()
 
-    def _build_region(bid: str, stop_at: str | None = None) -> list[dict[str, Any]]:
+    def _succ_has_conflicting_phi(target_bid: str, pred_a: str, pred_b: str) -> bool:
+        tb = bmap.get(target_bid)
+        if tb is None:
+            return False
+        for ins in tb.insns:
+            if ins.op == "PHI":
+                pmap = {p: v for p, v in ins.args}
+                if pred_b in pmap and pmap.get(pred_a, pmap[pred_b]) != pmap[pred_b]:
+                    return True
+        return False
+
+    def _can_fold_cond_mid(mid_id: str, cond_group: set[str], owner_id: str, stop_at: str | None) -> bool:
+        if mid_id in emitted or mid_id in cond_group or mid_id == stop_at or mid_id in loops:
+            return False
+        mb = bmap.get(mid_id)
+        if mb is None or not mb.preds or not (set(mb.preds) <= cond_group):
+            return False
+        if len(mb.insns) != 1 or mb.insns[0].op != "BR_COND":
+            return False
+        br_m = mb.insns[0]
+        for s_id in (str(br_m.args[2]), str(br_m.args[3])):
+            for g_id in cond_group:
+                if _succ_has_conflicting_phi(s_id, g_id, mid_id):
+                    return False
+        return True
+
+    def _fold_short_circuit(
+        owner_id: str,
+        init_ce: dict[str, Any],
+        t_id: str,
+        f_id: str,
+        stop_at: str | None,
+        *,
+        allowed_set: set[str] | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        ce = init_ce
+        cond_group: set[str] = {owner_id}
+        changed = True
+        while changed:
+            changed = False
+            if (allowed_set is None or t_id in allowed_set) and _can_fold_cond_mid(t_id, cond_group, owner_id, stop_at):
+                br2 = bmap[t_id].insns[0]
+                c2 = {
+                    "kind": "cmp",
+                    "lhs": br2.args[0],
+                    "op": normalize_rel_op(br2.subop),
+                    "rhs": br2.args[1],
+                    "bits": br2.bits,
+                }
+                t2, f2 = str(br2.args[2]), str(br2.args[3])
+                if f2 == f_id:
+                    emitted.add(t_id)
+                    cond_group.add(t_id)
+                    ce = {"kind": "logic", "op": "&&", "left": ce, "right": c2}
+                    t_id = t2
+                    changed = True
+                    continue
+                if t2 == f_id:
+                    emitted.add(t_id)
+                    cond_group.add(t_id)
+                    ce = {"kind": "logic", "op": "&&", "left": ce, "right": _negate_cond_expr(c2)}
+                    t_id = f2
+                    changed = True
+                    continue
+            if (allowed_set is None or f_id in allowed_set) and _can_fold_cond_mid(f_id, cond_group, owner_id, stop_at):
+                br2 = bmap[f_id].insns[0]
+                c2 = {
+                    "kind": "cmp",
+                    "lhs": br2.args[0],
+                    "op": normalize_rel_op(br2.subop),
+                    "rhs": br2.args[1],
+                    "bits": br2.bits,
+                }
+                t2, f2 = str(br2.args[2]), str(br2.args[3])
+                if t2 == t_id:
+                    emitted.add(f_id)
+                    cond_group.add(f_id)
+                    ce = {"kind": "logic", "op": "||", "left": ce, "right": c2}
+                    f_id = f2
+                    changed = True
+                    continue
+                if f2 == t_id:
+                    emitted.add(f_id)
+                    cond_group.add(f_id)
+                    ce = {"kind": "logic", "op": "||", "left": ce, "right": _negate_cond_expr(c2)}
+                    f_id = t2
+                    changed = True
+                    continue
+        return (ce, t_id, f_id)
+
+    def _extract_eq_cmp(br_ins: VirInsn) -> tuple[str, int, str, str] | None:
+        sop = normalize_rel_op(br_ins.subop)
+        if sop not in ("==", "!="):
+            return None
+        a0, a1 = br_ins.args[0], br_ins.args[1]
+        if isinstance(a0, str) and isinstance(a1, int):
+            scrut, cv = a0, int(a1)
+        elif isinstance(a1, str) and isinstance(a0, int):
+            scrut, cv = a1, int(a0)
+        else:
+            return None
+        t_b, f_b = str(br_ins.args[2]), str(br_ins.args[3])
+        return (scrut, cv, t_b, f_b) if sop == "==" else (scrut, cv, f_b, t_b)
+
+    def _try_match_cascaded_switch(
+        owner_id: str,
+        first_br: VirInsn,
+        stop_at: str | None,
+    ) -> tuple[str, int, str, list[tuple[int, str]], list[str]] | None:
+        first_eq = _extract_eq_cmp(first_br)
+        if first_eq is None:
+            return None
+        scrut, cv0, tgt0, nxt_id = first_eq
+        cases: list[tuple[int, str]] = [(cv0, tgt0)]
+        seen_vals: set[int] = {cv0}
+        mid_bids: list[str] = []
+        while nxt_id in bmap and nxt_id not in emitted and nxt_id != owner_id and nxt_id != stop_at and nxt_id not in loops:
+            nb = bmap[nxt_id]
+            if len(nb.preds) != 1 or len(nb.insns) != 1 or nb.insns[0].op != "BR_COND":
+                break
+            nxt_eq = _extract_eq_cmp(nb.insns[0])
+            if nxt_eq is None or nxt_eq[0] != scrut or nxt_eq[1] in seen_vals:
+                break
+            seen_vals.add(nxt_eq[1])
+            mid_bids.append(nxt_id)
+            cases.append((nxt_eq[1], nxt_eq[2]))
+            nxt_id = nxt_eq[3]
+        if len(cases) >= 3 and len({tb for _, tb in cases} | {nxt_id}) >= 2:
+            return (scrut, first_br.bits, nxt_id, cases, mid_bids)
+        return None
+
+    def _ends_with_transfer(ast_nodes: list[dict[str, Any]]) -> bool:
+        if not ast_nodes:
+            return False
+        tail = ast_nodes[-1]
+        k = tail.get("kind")
+        if k in ("break", "continue", "goto"):
+            return True
+        if k == "block":
+            tb = bmap.get(str(tail.get("block_id") or ""))
+            if tb and tb.insns and tb.insns[-1].op == "RET":
+                return True
+        return False
+
+    def _is_short_leaf_ret(bid_x: str) -> bool:
+        bx = bmap.get(bid_x)
+        return (
+            bx is not None
+            and bid_x not in emitted
+            and not bx.succs
+            and len(bx.preds) == 1
+            and bool(bx.insns)
+            and bx.insns[-1].op == "RET"
+            and len(bx.insns) <= 3
+        )
+
+    def _is_nontrivial_continuation(bid_y: str) -> bool:
+        by = bmap.get(bid_y)
+        if by is None or not by.succs:
+            return False
+        # Do not un-indent a pure leaf-return `else if` dispatch node (`if (k==1) ret A; else if (k==2) ret B; else ret C;`)
+        y_body = [i for i in by.insns if i.op not in ("JMP", "BR_COND", "SWITCH")]
+        if not y_body and all((s in bmap and not bmap[s].succs) for s in by.succs):
+            return False
+        return True
+
+    # `loop_stack` entries: `(hdr_id, loop_body_set, loop_exit_id)`
+    LoopFrame = tuple[str, set[str], str | None]
+
+    def _build_arm(
+        target_id: str,
+        stop_at: str | None,
+        loop_stack: tuple[LoopFrame, ...],
+        in_switch: bool,
+        entered_hdrs: frozenset[str],
+    ) -> list[dict[str, Any]]:
+        if target_id == stop_at:
+            return []
+        if loop_stack:
+            hdr_id, _bset, exit_id = loop_stack[-1]
+            if target_id == hdr_id:
+                return [{"kind": "continue"}]
+            if exit_id is not None and target_id == exit_id and not in_switch:
+                return [{"kind": "break"}]
+        return _build_region(target_id, stop_at=stop_at, loop_stack=loop_stack, in_switch=in_switch, entered_hdrs=entered_hdrs)
+
+    def _build_switch_node(
+        cur_id: str,
+        has_body_insns: bool,
+        scrutinee: Operand,
+        sw_bits: int,
+        default_bid: str,
+        case_pairs: list[tuple[int, str]],
+        stop_at: str | None,
+        loop_stack: tuple[LoopFrame, ...],
+        entered_hdrs: frozenset[str],
+    ) -> tuple[dict[str, Any], str | None]:
+        raw_pdom = ipdom.get(cur_id)
+        merge_id: str | None
+        if raw_pdom is None or raw_pdom == vexit:
+            merge_id = stop_at
+        elif loop_stack and raw_pdom not in loop_stack[-1][1]:
+            merge_id = loop_stack[-1][0] if raw_pdom == loop_stack[-1][0] else stop_at
+        else:
+            merge_id = raw_pdom
+
+        grouped: dict[str, list[int]] = {}
+        for cv, tb in case_pairs:
+            tb_s = str(tb)
+            if tb_s == default_bid:
+                continue
+            grouped.setdefault(tb_s, []).append(int(cv))
+
+        cases_ast: list[dict[str, Any]] = []
+        for tb_s, vals in grouped.items():
+            if tb_s == merge_id:
+                c_body: list[dict[str, Any]] = [{"kind": "break"}]
+            elif loop_stack and tb_s == loop_stack[-1][0]:
+                c_body = [{"kind": "continue"}]
+            else:
+                c_body = _build_region(
+                    tb_s,
+                    stop_at=merge_id,
+                    loop_stack=loop_stack,
+                    in_switch=True,
+                    entered_hdrs=entered_hdrs,
+                )
+                if not _ends_with_transfer(c_body):
+                    c_body.append({"kind": "break"})
+            cases_ast.append({"values": vals, "body": c_body})
+
+        if default_bid == merge_id or default_bid not in bmap:
+            def_body: list[dict[str, Any]] = []
+        elif loop_stack and default_bid == loop_stack[-1][0]:
+            def_body = [{"kind": "continue"}]
+        else:
+            def_body = _build_region(
+                default_bid,
+                stop_at=merge_id,
+                loop_stack=loop_stack,
+                in_switch=True,
+                entered_hdrs=entered_hdrs,
+            )
+            if def_body and not _ends_with_transfer(def_body):
+                def_body.append({"kind": "break"})
+
+        sw_node = {
+            "kind": "switch",
+            "block_id": cur_id if not has_body_insns else None,
+            "expr": scrutinee,
+            "bits": sw_bits,
+            "cases": cases_ast,
+            "default": def_body,
+        }
+        return (sw_node, merge_id)
+
+    def _build_region(
+        bid: str,
+        stop_at: str | None = None,
+        loop_stack: tuple[LoopFrame, ...] = (),
+        in_switch: bool = False,
+        entered_hdrs: frozenset[str] = frozenset(),
+    ) -> list[dict[str, Any]]:
         nodes: list[dict[str, Any]] = []
         cur: str | None = bid
+        active_loop = loop_stack[-1] if loop_stack else None
+
         while cur and cur != stop_at and cur in bmap:
+            if active_loop is not None:
+                hdr_id, loop_bset, loop_exit = active_loop
+                if cur == hdr_id and cur in entered_hdrs and cur in emitted:
+                    nodes.append({"kind": "continue"})
+                    break
+                if loop_exit is not None and cur == loop_exit:
+                    if not in_switch:
+                        nodes.append({"kind": "break"})
+                    else:
+                        nodes.append({"kind": "goto", "target": cur})
+                    break
+                # Never absorb non-loop blocks into a loop body unless it is a single-pred inline return guard
+                if cur not in loop_bset and not _is_short_leaf_ret(cur):
+                    nodes.append({"kind": "goto", "target": cur})
+                    break
+
             if cur in emitted:
                 nodes.append({"kind": "goto", "target": cur})
                 break
-            emitted.add(cur)
+
             blk = bmap[cur]
-            body_insns = [i for i in blk.insns if i.op not in ("JMP", "BR_COND")]
+            body_insns = [i for i in blk.insns if i.op not in ("JMP", "BR_COND", "SWITCH")]
             last = blk.insns[-1] if blk.insns else None
 
-            # Check natural loop header: a predecessor has `order_idx >= order_idx[cur]`!
-            has_backedge = any(order_idx.get(p, -1) >= order_idx[cur] for p in blk.preds)
-            if has_backedge and last and last.op == "BR_COND":
-                t_id, f_id = str(last.args[2]), str(last.args[3])
-                # Choose which branch stays in the loop (self-loop or smaller/backedge-reaching block)
-                if t_id == cur:
-                    body_id, exit_id = t_id, f_id
-                elif f_id == cur:
-                    body_id, exit_id = f_id, t_id
-                else:
-                    body_id, exit_id = (t_id, f_id) if order_idx.get(t_id, 999) <= order_idx.get(f_id, 999) else (f_id, t_id)
+            # Natural loop header handling (dominance-based, completely independent of `fn.blocks` order!)
+            if cur in loops and cur not in entered_hdrs:
+                l_bset = loops[cur]
+                exit_cands: list[str] = []
+                for lb_id in l_bset:
+                    for s_id in bmap[lb_id].succs:
+                        if s_id not in l_bset and s_id not in exit_cands:
+                            exit_cands.append(s_id)
 
-                norm_subop = normalize_rel_op(last.subop)
-                loop_op = negate_rel_op(norm_subop) if body_id == f_id else norm_subop
-                cond_s = f"{last.args[0]} {loop_op} {last.args[1]}"
-
-                if body_id == cur:
-                    # Single-block bottom-tested self-loop: `do { <cur> } while (cond);`
-                    nodes.append({
-                        "kind": "do_while",
-                        "block_id": cur,
-                        "cond": cond_s,
+                if last and last.op == "BR_COND":
+                    init_ce = {
+                        "kind": "cmp",
                         "lhs": last.args[0],
-                        "op": loop_op,
+                        "op": normalize_rel_op(last.subop),
                         "rhs": last.args[1],
                         "bits": last.bits,
-                        "body": [{"kind": "block", "block_id": cur}] if body_insns else [],
-                    })
+                    }
+                    t_id, f_id = str(last.args[2]), str(last.args[3])
+
+                    # 1. Single-block bottom-tested self-loop: `do { <cur> } while (cond);`
+                    if l_bset == {cur} and (t_id == cur or f_id == cur):
+                        emitted.add(cur)
+                        body_id = cur
+                        exit_id: str | None = f_id if t_id == cur else t_id
+                        loop_ce = _negate_cond_expr(init_ce) if body_id == f_id else init_ce
+                        p_lhs, p_op, p_rhs, p_bits = _primary_cmp_fields(loop_ce, last.bits)
+                        nodes.append({
+                            "kind": "do_while",
+                            "block_id": cur,
+                            "cond": _format_cond_expr_text(loop_ce),
+                            "cond_expr": loop_ce,
+                            "lhs": p_lhs,
+                            "op": p_op,
+                            "rhs": p_rhs,
+                            "bits": p_bits,
+                            "body": [{"kind": "block", "block_id": cur}] if body_insns else [],
+                        })
+                        cur = exit_id
+                        continue
+
+                    # 2. Header-tested `while` loop (allowing short-circuit `&&`/`||` inside header test!)
+                    emitted.add(cur)
+                    fold_ce, ft_id, ff_id = _fold_short_circuit(cur, init_ce, t_id, f_id, stop_at, allowed_set=l_bset)
+                    if (ft_id in l_bset) ^ (ff_id in l_bset):
+                        body_id = ft_id if ft_id in l_bset else ff_id
+                        exit_id = ff_id if ft_id in l_bset else ft_id
+                        loop_ce = _negate_cond_expr(fold_ce) if body_id == ff_id else fold_ce
+                        p_lhs, p_op, p_rhs, p_bits = _primary_cmp_fields(loop_ce, last.bits)
+                        next_stack = (*loop_stack, (cur, l_bset, exit_id))
+                        loop_body = _build_region(
+                            body_id,
+                            stop_at=cur,
+                            loop_stack=next_stack,
+                            in_switch=False,
+                            entered_hdrs=entered_hdrs | {cur},
+                        )
+                        nodes.append({
+                            "kind": "while",
+                            "block_id": cur,
+                            "header_block_id": cur if body_insns else None,
+                            "cond": _format_cond_expr_text(loop_ce),
+                            "cond_expr": loop_ce,
+                            "lhs": p_lhs,
+                            "op": p_op,
+                            "rhs": p_rhs,
+                            "bits": p_bits,
+                            "body": loop_body,
+                        })
+                        cur = exit_id
+                        continue
+                    # Undo premature `emitted.add(cur)` if both header arms stay inside `l_bset` (handled by general `while(1)` below)
+                    emitted.discard(cur)
+
+                # 3. General multi-block natural loop (e.g. header starts with an intra-loop diamond or switch)
+                pdom_h = ipdom.get(cur)
+                if pdom_h is not None and pdom_h != vexit and pdom_h not in l_bset:
+                    exit_id = pdom_h
+                elif len(exit_cands) == 1:
+                    exit_id = exit_cands[0]
+                elif exit_cands:
+                    non_ret = [e for e in exit_cands if e in bmap and bmap[e].succs]
+                    exit_id = non_ret[0] if non_ret else exit_cands[0]
                 else:
-                    loop_body = _build_region(body_id, stop_at=cur)
-                    nodes.append({
-                        "kind": "while",
-                        "block_id": cur,
-                        "header_block_id": cur if body_insns else None,
-                        "cond": cond_s,
-                        "lhs": last.args[0],
-                        "op": loop_op,
-                        "rhs": last.args[1],
-                        "bits": last.bits,
-                        "body": loop_body,
-                    })
+                    exit_id = None
+
+                next_stack = (*loop_stack, (cur, l_bset, exit_id))
+                true_ce = {"kind": "cmp", "lhs": 1, "op": "!=", "rhs": 0, "bits": fn.word_bits}
+                loop_body = _build_region(
+                    cur,
+                    stop_at=exit_id,
+                    loop_stack=next_stack,
+                    in_switch=False,
+                    entered_hdrs=entered_hdrs | {cur},
+                )
+                # Strip redundant trailing `continue;` at very bottom of `while (1)` body
+                if loop_body and loop_body[-1].get("kind") == "continue":
+                    loop_body.pop()
+                nodes.append({
+                    "kind": "while",
+                    "block_id": cur,
+                    "header_block_id": None,
+                    "cond": "1 != 0",
+                    "cond_expr": true_ce,
+                    "lhs": 1,
+                    "op": "!=",
+                    "rhs": 0,
+                    "bits": fn.word_bits,
+                    "body": loop_body,
+                })
                 cur = exit_id
                 continue
 
+            emitted.add(cur)
             if body_insns:
                 nodes.append({"kind": "block", "block_id": cur})
 
             if last is None or last.op == "RET":
                 break
+
             if last.op == "JMP":
                 nxt = str(last.args[0])
                 if nxt == stop_at:
                     break
+                if active_loop is not None:
+                    if nxt == active_loop[0]:
+                        nodes.append({"kind": "continue"})
+                        break
+                    if active_loop[2] is not None and nxt == active_loop[2] and not in_switch:
+                        nodes.append({"kind": "break"})
+                        break
                 cur = nxt
                 continue
+
+            if last.op == "SWITCH" and len(last.args) >= 2:
+                sw_node, merge_id = _build_switch_node(
+                    cur,
+                    bool(body_insns),
+                    last.args[0],
+                    last.bits,
+                    str(last.args[1]),
+                    [(int(cv), str(tb)) for cv, tb in last.args[2:]],
+                    stop_at,
+                    loop_stack,
+                    entered_hdrs,
+                )
+                nodes.append(sw_node)
+                cur = merge_id
+                continue
+
             if last.op == "BR_COND":
-                t_id, f_id = str(last.args[2]), str(last.args[3])
-                t_blk, f_blk = bmap.get(t_id), bmap.get(f_id)
-                join_id: str | None = None
-                if t_blk and f_blk and len(t_blk.succs) == 1 and t_blk.succs == f_blk.succs:
-                    join_id = t_blk.succs[0]
-                then_ast = _build_region(t_id, stop_at=join_id)
-                else_ast = _build_region(f_id, stop_at=join_id)
-                nodes.append({
-                    "kind": "if",
-                    "block_id": cur if not body_insns else None,
+                # Check >= 3 cascaded `==` / `!=` comparisons on same scrutinee -> structured `switch`
+                casc = _try_match_cascaded_switch(cur, last, stop_at)
+                if casc is not None:
+                    c_scrut, c_bits, c_def, c_cases, c_mids = casc
+                    for m_bid in c_mids:
+                        emitted.add(m_bid)
+                    sw_node, merge_id = _build_switch_node(
+                        cur,
+                        bool(body_insns),
+                        c_scrut,
+                        c_bits,
+                        c_def,
+                        c_cases,
+                        stop_at,
+                        loop_stack,
+                        entered_hdrs,
+                    )
+                    nodes.append(sw_node)
+                    cur = merge_id
+                    continue
+
+                init_ce = {
+                    "kind": "cmp",
                     "lhs": last.args[0],
                     "op": normalize_rel_op(last.subop),
                     "rhs": last.args[1],
                     "bits": last.bits,
+                }
+                t_raw, f_raw = str(last.args[2]), str(last.args[3])
+                ce, t_id, f_id = _fold_short_circuit(cur, init_ce, t_raw, f_raw, stop_at)
+
+                # Inside a loop body: check `break` guard (`goto loop_exit`) and `continue` guard (`goto loop_hdr`)
+                if active_loop is not None:
+                    hdr_id, l_bset, l_exit = active_loop
+                    if l_exit is not None and not in_switch and ((t_id == l_exit) ^ (f_id == l_exit)):
+                        brk_ce = ce if t_id == l_exit else _negate_cond_expr(ce)
+                        cont_id = f_id if t_id == l_exit else t_id
+                        p_lhs, p_op, p_rhs, p_bits = _primary_cmp_fields(brk_ce, last.bits)
+                        nodes.append({
+                            "kind": "if",
+                            "block_id": cur if not body_insns else None,
+                            "cond": _format_cond_expr_text(brk_ce),
+                            "cond_expr": brk_ce,
+                            "lhs": p_lhs,
+                            "op": p_op,
+                            "rhs": p_rhs,
+                            "bits": p_bits,
+                            "then": [{"kind": "break"}],
+                            "else": [],
+                        })
+                        cur = cont_id
+                        continue
+                    if (t_id == hdr_id) ^ (f_id == hdr_id):
+                        cnt_ce = ce if t_id == hdr_id else _negate_cond_expr(ce)
+                        cont_id = f_id if t_id == hdr_id else t_id
+                        if cont_id in l_bset:
+                            p_lhs, p_op, p_rhs, p_bits = _primary_cmp_fields(cnt_ce, last.bits)
+                            nodes.append({
+                                "kind": "if",
+                                "block_id": cur if not body_insns else None,
+                                "cond": _format_cond_expr_text(cnt_ce),
+                                "cond_expr": cnt_ce,
+                                "lhs": p_lhs,
+                                "op": p_op,
+                                "rhs": p_rhs,
+                                "bits": p_bits,
+                                "then": [{"kind": "continue"}],
+                                "else": [],
+                            })
+                            cur = cont_id
+                            continue
+
+                # Determine exact post-dominator merge point `join_id`
+                raw_join = ipdom.get(cur)
+                if raw_join is None or raw_join == vexit:
+                    join_id: str | None = None
+                elif active_loop is not None and raw_join not in active_loop[1]:
+                    join_id = None
+                else:
+                    join_id = raw_join
+
+                if join_id is not None:
+                    if t_id == join_id and f_id == join_id:
+                        cur = join_id
+                        continue
+                    if t_id == join_id and f_id != join_id:
+                        ce = _negate_cond_expr(ce)
+                        t_id, f_id = f_id, t_id
+                    then_ast = _build_arm(t_id, join_id, loop_stack, in_switch, entered_hdrs)
+                    else_ast = [] if f_id == join_id else _build_arm(f_id, join_id, loop_stack, in_switch, entered_hdrs)
+                    p_lhs, p_op, p_rhs, p_bits = _primary_cmp_fields(ce, last.bits)
+                    nodes.append({
+                        "kind": "if",
+                        "block_id": cur if not body_insns else None,
+                        "cond": _format_cond_expr_text(ce),
+                        "cond_expr": ce,
+                        "lhs": p_lhs,
+                        "op": p_op,
+                        "rhs": p_rhs,
+                        "bits": p_bits,
+                        "then": then_ast,
+                        "else": else_ast,
+                    })
+                    cur = join_id
+                    continue
+
+                # `join_id is None`: check asymmetric early-return guard (`if (err) { return ...; } <continuation>`)
+                if _is_short_leaf_ret(t_id) and _is_nontrivial_continuation(f_id):
+                    then_ast = _build_arm(t_id, stop_at, loop_stack, in_switch, entered_hdrs)
+                    p_lhs, p_op, p_rhs, p_bits = _primary_cmp_fields(ce, last.bits)
+                    nodes.append({
+                        "kind": "if",
+                        "block_id": cur if not body_insns else None,
+                        "cond": _format_cond_expr_text(ce),
+                        "cond_expr": ce,
+                        "lhs": p_lhs,
+                        "op": p_op,
+                        "rhs": p_rhs,
+                        "bits": p_bits,
+                        "then": then_ast,
+                        "else": [],
+                    })
+                    cur = f_id
+                    continue
+                if _is_short_leaf_ret(f_id) and _is_nontrivial_continuation(t_id):
+                    neg_ce = _negate_cond_expr(ce)
+                    then_ast = _build_arm(f_id, stop_at, loop_stack, in_switch, entered_hdrs)
+                    p_lhs, p_op, p_rhs, p_bits = _primary_cmp_fields(neg_ce, last.bits)
+                    nodes.append({
+                        "kind": "if",
+                        "block_id": cur if not body_insns else None,
+                        "cond": _format_cond_expr_text(neg_ce),
+                        "cond_expr": neg_ce,
+                        "lhs": p_lhs,
+                        "op": p_op,
+                        "rhs": p_rhs,
+                        "bits": p_bits,
+                        "then": then_ast,
+                        "else": [],
+                    })
+                    cur = t_id
+                    continue
+
+                # Symmetric / two-armed exit conditional
+                then_ast = _build_arm(t_id, stop_at, loop_stack, in_switch, entered_hdrs)
+                else_ast = _build_arm(f_id, stop_at, loop_stack, in_switch, entered_hdrs)
+                p_lhs, p_op, p_rhs, p_bits = _primary_cmp_fields(ce, last.bits)
+                nodes.append({
+                    "kind": "if",
+                    "block_id": cur if not body_insns else None,
+                    "cond": _format_cond_expr_text(ce),
+                    "cond_expr": ce,
+                    "lhs": p_lhs,
+                    "op": p_op,
+                    "rhs": p_rhs,
+                    "bits": p_bits,
                     "then": then_ast,
                     "else": else_ast,
                 })
-                cur = join_id
-                continue
+                break
             break
         return nodes
 
@@ -1869,13 +3460,15 @@ def _pass6_structure_control_flow(fn: VirFunction) -> None:
 
 
 def optimize_vir(fn: VirFunction) -> VirFunction:
-    """Execute the full 6-pass SSA deobfuscation pipeline in place and return ``fn``."""
+    """Execute the full SSA deobfuscation pipeline in place and return ``fn``."""
     fn.recompute_cfg_links()
     _pass1_promote_vregs_to_ssa(fn)
     _pass2_fold_universal_and_mba(fn)
+    _pass2b_known_bits_and_idioms(fn)
     _pass3_sccp_constant_fold(fn)
     _pass4_forward_memory_stores(fn)
     _pass2_fold_universal_and_mba(fn)
+    _pass2b_known_bits_and_idioms(fn)
     _pass3_sccp_constant_fold(fn)
     _pass5_eliminate_dead_code(fn)
     _pass6_structure_control_flow(fn)

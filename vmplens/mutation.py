@@ -35,6 +35,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import heapq
+import inspect
 from pathlib import Path
 import struct
 import time
@@ -168,10 +169,11 @@ class _MutBlock:
     start_rva: int
     raw_insns: list[_MutInsn] = field(default_factory=list)
     clean_insns: list[_MutInsn] = field(default_factory=list)
-    flow_kind: str = "ret"  # "jmp", "jcc", "ret", "trap"
+    flow_kind: str = "ret"  # "jmp", "jcc", "switch", "ret", "trap"
     jcc_mn: str = ""
     succ_ids: list[str] = field(default_factory=list)
     preds: list[str] = field(default_factory=list)
+    switch_info: dict[str, Any] | None = None
 
 
 def _detect_pic_get_pc_thunk(
@@ -211,6 +213,436 @@ def _insn_touches_sp(cs_ins: capstone.CsInsn) -> bool:
         return True
     op_low = cs_ins.op_str.lower()
     return any(tok in op_low for tok in ("esp", "rsp", "sp", "spl"))
+
+
+def _try_resolve_jump_table(
+    pc: int,
+    jmp_cs: capstone.CsInsn,
+    insn_by_rva: dict[int, _MutInsn],
+    image: core.ImagePort,
+    sample: core.SampleIdentity,
+    eff_base: int,
+    is_64: bool,
+    vm_enter_set: set[int],
+) -> dict[str, Any] | None:
+    """Statically resolve bounded x86 absolute and x64 RIP/image-relative switch jump tables."""
+    if len(jmp_cs.operands) != 1:
+        return None
+    mask = 0xFFFFFFFFFFFFFFFF if is_64 else 0xFFFFFFFF
+    word_bits = 64 if is_64 else 32
+
+    # Build reverse CFG edges across already-decoded instructions to trace up to 16 steps back from `pc`
+    preds_of: dict[int, list[tuple[int, str]]] = {}
+    for mi in insn_by_rva.values():
+        if mi.flow_kind == "step":
+            preds_of.setdefault(mi.next_rva, []).append((mi.rva, "step"))
+        elif mi.flow_kind == "jmp" and mi.targets:
+            preds_of.setdefault(mi.targets[0], []).append((mi.rva, "jmp"))
+        elif mi.flow_kind == "jcc" and len(mi.targets) == 2:
+            preds_of.setdefault(mi.targets[0], []).append((mi.rva, "jcc_taken"))
+            preds_of.setdefault(mi.targets[1], []).append((mi.rva, "jcc_fall"))
+
+    rev_steps: list[tuple[_MutInsn, str, int]] = []
+    cur_r = pc
+    visited_r: set[int] = {pc}
+    for _ in range(16):
+        cands = [(sr, ek) for sr, ek in preds_of.get(cur_r, []) if sr not in visited_r and sr in insn_by_rva]
+        if not cands:
+            break
+        # Prefer `step` / `jcc_*` edges with `sr < cur_r`, else first available predecessor
+        cands.sort(key=lambda pair: (0 if pair[1].startswith(("step", "jcc")) else 1, 0 if pair[0] < cur_r else 1, abs(cur_r - pair[0])))
+        best_sr, best_ek = cands[0]
+        visited_r.add(best_sr)
+        rev_steps.append((insn_by_rva[best_sr], best_ek, cur_r))
+        cur_r = best_sr
+    trace = list(reversed(rev_steps))
+
+    # Mini-symbolic register lattice:
+    # - ("const", int_va)
+    # - ("var", root_reg, delta_int, width_bits, actual_reg_name)
+    # - ("idx1", orig_var_tuple, byte_table_va, def_rva)
+    # - ("tbl_load", idx_tuple, table_va, scale_bytes, is_signed, capture_rva, load_rva)
+    # - ("tbl_target", idx_tuple, table_va, scale_bytes, is_signed, base_add_va, capture_rva, rva_set_tuple)
+    reg_env: dict[str, tuple[Any, ...]] = {}
+
+    def _root_and_bits(reg_nm: str) -> tuple[str, int] | None:
+        ci = _canon_reg(reg_nm, is_64)
+        if ci is None:
+            return None
+        return (ci[0], ci[1])
+
+    def _get_reg(reg_nm: str) -> tuple[Any, ...]:
+        rb = _root_and_bits(reg_nm)
+        if rb is None:
+            return ("unknown",)
+        root_r, b_w = rb
+        if root_r in reg_env:
+            st = reg_env[root_r]
+            if st[0] == "var" and b_w < st[3]:
+                return ("var", st[1], st[2], b_w, reg_nm.lower())
+            return st
+        return ("var", root_r, 0, b_w, reg_nm.lower())
+
+    def _set_reg(reg_nm: str, val: tuple[Any, ...]) -> None:
+        rb = _root_and_bits(reg_nm)
+        if rb is not None:
+            reg_env[rb[0]] = val
+
+    def _resolve_jmp_redirect(rva_t: int) -> int:
+        seen_j: set[int] = set()
+        cur_t = rva_t
+        while cur_t in insn_by_rva and cur_t not in seen_j:
+            seen_j.add(cur_t)
+            mj = insn_by_rva[cur_t]
+            if mj.flow_kind == "jmp" and mj.targets and len(mj.op_str) > 0 and mj.mn == "jmp":
+                # Only follow trivial single-insn jump trampolines (`jmp def_rva`)
+                cur_t = mj.targets[0]
+            else:
+                break
+        return cur_t
+
+    _STACK_REGS = frozenset({"esp", "rsp", "ebp", "rbp", "sp", "bp"})
+
+    def _parse_table_mem(
+        cs_i: capstone.CsInsn,
+        mem: Any,
+        insn_rva: int,
+        insn_next_rva: int,
+    ) -> tuple[tuple[Any, ...], int, int] | None:
+        """Parse `[base + idx * scale + disp]` into `(idx_state, table_va, scale)`."""
+        scale = int(mem.scale or 1)
+        disp = int(mem.disp or 0)
+        base_nm = cs_i.reg_name(mem.base).lower() if mem.base != 0 else ""
+        idx_nm = cs_i.reg_name(mem.index).lower() if mem.index != 0 else ""
+        if base_nm in _STACK_REGS or idx_nm in _STACK_REGS:
+            return None
+
+        base_va = 0
+        idx_st: tuple[Any, ...] | None = None
+        if base_nm == "rip":
+            base_va = (eff_base + insn_next_rva) & mask
+        elif base_nm:
+            bst = _get_reg(base_nm)
+            if bst[0] == "const":
+                base_va = int(bst[1])
+            elif scale == 1 and not idx_nm and bst[0] in ("var", "idx1"):
+                idx_st = bst
+            else:
+                return None
+
+        if idx_nm:
+            ist = _get_reg(idx_nm)
+            if ist[0] in ("var", "idx1"):
+                idx_st = ist
+            elif scale == 1 and ist[0] == "const" and idx_st is not None:
+                base_va = (base_va + int(ist[1])) & mask
+            else:
+                return None
+
+        if idx_st is None:
+            return None
+        table_va = (base_va + disp) & mask
+        return (idx_st, table_va, scale)
+
+    # Bounds constraints keyed by `root_reg`: `{"min": int, "max": int | None, "default_rva": int | None}`
+    bounds_by_root: dict[str, dict[str, Any]] = {}
+    last_cmp: tuple[tuple[Any, ...], int, int] | None = None
+
+    for mi, edge_k, _nxt_r in trace:
+        if mi.synth_kind == "data_mov":
+            d_reg = str(mi.synth_data.get("dest_reg") or "")
+            imm_v = int(mi.synth_data.get("imm_val") or 0) & mask
+            if d_reg:
+                _set_reg(d_reg, ("const", imm_v))
+            continue
+
+        cs_i = mi.cs_insn
+        if cs_i is None:
+            if mi.synth_kind in ("ext_call", "vm_call", "vmt_call"):
+                reg_env.clear()
+                last_cmp = None
+            continue
+
+        mn = mi.mn
+        ops = cs_i.operands
+
+        if mi.flow_kind == "jcc" and len(mi.targets) == 2 and last_cmp is not None:
+            cmp_st, cmp_imm, cmp_w = last_cmp
+            if cmp_st[0] == "var":
+                root_c, delta_c = str(cmp_st[1]), int(cmp_st[2])
+                c_mask = (1 << cmp_w) - 1
+                u_imm = cmp_imm & c_mask
+                # Convert signed 32-bit bias like `0xFFFFFFF6` (-10) to signed int
+                if delta_c >= (1 << (cmp_w - 1)):
+                    delta_c -= (1 << cmp_w)
+                taken_r, fall_r = mi.targets[0], mi.targets[1]
+                cc = mn[1:].lower()
+                b_rec = bounds_by_root.setdefault(root_c, {"min": -delta_c, "max": None, "default_rva": None})
+                if edge_k == "jcc_fall":
+                    def_cand = _resolve_jmp_redirect(taken_r)
+                    if cc in ("a", "nbe"):  # fallthrough means `val + delta <= u_imm`
+                        b_rec["min"] = max(b_rec["min"], -delta_c)
+                        b_rec["max"] = u_imm - delta_c if b_rec["max"] is None else min(b_rec["max"], u_imm - delta_c)
+                        b_rec["default_rva"] = def_cand
+                    elif cc in ("ae", "nb", "nc") and u_imm >= 1:  # fallthrough means `val + delta < u_imm`
+                        b_rec["min"] = max(b_rec["min"], -delta_c)
+                        b_rec["max"] = (u_imm - 1) - delta_c if b_rec["max"] is None else min(b_rec["max"], (u_imm - 1) - delta_c)
+                        b_rec["default_rva"] = def_cand
+                    elif cc in ("b", "nae", "c"):  # fallthrough means `val + delta >= u_imm`
+                        b_rec["min"] = max(b_rec["min"], u_imm - delta_c)
+                        if b_rec["default_rva"] is None:
+                            b_rec["default_rva"] = def_cand
+                    elif cc in ("be", "na"):  # fallthrough means `val + delta > u_imm`
+                        b_rec["min"] = max(b_rec["min"], (u_imm + 1) - delta_c)
+                        if b_rec["default_rva"] is None:
+                            b_rec["default_rva"] = def_cand
+                elif edge_k == "jcc_taken":
+                    def_cand = _resolve_jmp_redirect(fall_r)
+                    if cc in ("be", "na"):  # taken means `val + delta <= u_imm`
+                        b_rec["min"] = max(b_rec["min"], -delta_c)
+                        b_rec["max"] = u_imm - delta_c if b_rec["max"] is None else min(b_rec["max"], u_imm - delta_c)
+                        b_rec["default_rva"] = def_cand
+                    elif cc in ("b", "nae", "c") and u_imm >= 1:  # taken means `val + delta < u_imm`
+                        b_rec["min"] = max(b_rec["min"], -delta_c)
+                        b_rec["max"] = (u_imm - 1) - delta_c if b_rec["max"] is None else min(b_rec["max"], (u_imm - 1) - delta_c)
+                        b_rec["default_rva"] = def_cand
+                    elif cc in ("ae", "nb", "nc"):
+                        b_rec["min"] = max(b_rec["min"], u_imm - delta_c)
+                        if b_rec["default_rva"] is None:
+                            b_rec["default_rva"] = def_cand
+                    elif cc in ("a", "nbe"):
+                        b_rec["min"] = max(b_rec["min"], (u_imm + 1) - delta_c)
+                        if b_rec["default_rva"] is None:
+                            b_rec["default_rva"] = def_cand
+            continue
+
+        if mn == "cmp" and len(ops) == 2 and ops[0].type == cs_x86.X86_OP_REG and ops[1].type == cs_x86.X86_OP_IMM:
+            r_nm = cs_i.reg_name(ops[0].reg).lower()
+            rb = _root_and_bits(r_nm)
+            c_bits = rb[1] if rb else word_bits
+            last_cmp = (_get_reg(r_nm), int(ops[1].imm), c_bits)
+            continue
+
+        if mn == "lea" and len(ops) == 2 and ops[0].type == cs_x86.X86_OP_REG and ops[1].type == cs_x86.X86_OP_MEM:
+            dst_nm = cs_i.reg_name(ops[0].reg).lower()
+            dst_rb = _root_and_bits(dst_nm)
+            d_bits = dst_rb[1] if dst_rb else word_bits
+            mem = ops[1].mem
+            b_nm = cs_i.reg_name(mem.base).lower() if mem.base != 0 else ""
+            i_nm = cs_i.reg_name(mem.index).lower() if mem.index != 0 else ""
+            disp = int(mem.disp or 0)
+            if b_nm == "rip" and not i_nm:
+                _set_reg(dst_nm, ("const", (eff_base + mi.next_rva + disp) & mask))
+            elif b_nm and not i_nm:
+                bst = _get_reg(b_nm)
+                if bst[0] == "const":
+                    _set_reg(dst_nm, ("const", (int(bst[1]) + disp) & mask))
+                elif bst[0] == "var":
+                    _set_reg(dst_nm, ("var", bst[1], int(bst[2]) + disp, min(d_bits, int(bst[3])), dst_nm))
+                else:
+                    _set_reg(dst_nm, ("unknown",))
+            elif b_nm and i_nm and int(mem.scale or 1) == 1 and disp == 0:
+                bst, ist = _get_reg(b_nm), _get_reg(i_nm)
+                if bst[0] == "tbl_load" and ist[0] == "const":
+                    _set_reg(dst_nm, ("tbl_target", bst[1], bst[2], bst[3], bst[4], int(ist[1]), bst[5], (bst[6], mi.rva)))
+                elif ist[0] == "tbl_load" and bst[0] == "const":
+                    _set_reg(dst_nm, ("tbl_target", ist[1], ist[2], ist[3], ist[4], int(bst[1]), ist[5], (ist[6], mi.rva)))
+                else:
+                    _set_reg(dst_nm, ("unknown",))
+            else:
+                _set_reg(dst_nm, ("unknown",))
+            continue
+
+        if mn in ("mov", "movabs", "movzx", "movsx", "movsxd") and len(ops) == 2 and ops[0].type == cs_x86.X86_OP_REG:
+            dst_nm = cs_i.reg_name(ops[0].reg).lower()
+            dst_rb = _root_and_bits(dst_nm)
+            d_bits = dst_rb[1] if dst_rb else word_bits
+            if ops[1].type == cs_x86.X86_OP_IMM:
+                _set_reg(dst_nm, ("const", int(ops[1].imm) & mask))
+            elif ops[1].type == cs_x86.X86_OP_REG:
+                src_nm = cs_i.reg_name(ops[1].reg).lower()
+                src_rb = _root_and_bits(src_nm)
+                s_bits = src_rb[1] if src_rb else d_bits
+                sst = _get_reg(src_nm)
+                if sst[0] == "var":
+                    _set_reg(dst_nm, ("var", sst[1], sst[2], min(s_bits, int(sst[3])), dst_nm))
+                else:
+                    _set_reg(dst_nm, sst)
+            elif ops[1].type == cs_x86.X86_OP_MEM:
+                mem_sz = int(ops[1].size or (4 if not is_64 else 8))
+                parsed_m = _parse_table_mem(cs_i, ops[1].mem, mi.rva, mi.next_rva)
+                matched_tbl = False
+                if parsed_m is not None:
+                    idx_st, tbl_va, sc = parsed_m
+                    if mem_sz == 1 and sc == 1 and idx_st[0] == "var":
+                        _set_reg(dst_nm, ("idx1", idx_st, tbl_va, mi.rva))
+                        matched_tbl = True
+                    elif mem_sz in (4, 8) and sc == mem_sz:
+                        is_sx = mn in ("movsx", "movsxd")
+                        cap_rva = int(idx_st[3]) if idx_st[0] == "idx1" else mi.rva
+                        _set_reg(dst_nm, ("tbl_load", idx_st, tbl_va, sc, is_sx, cap_rva, mi.rva))
+                        matched_tbl = True
+                if not matched_tbl and dst_rb is not None:
+                    # Fresh load (e.g. `mov eax, [esp+4]` loading switch scrutinee into `eax`) resets `dst_nm` to fresh var!
+                    _set_reg(dst_nm, ("var", dst_rb[0], 0, d_bits, dst_nm))
+                    bounds_by_root.pop(dst_rb[0], None)
+            continue
+
+        if mn in ("add", "sub") and len(ops) == 2 and ops[0].type == cs_x86.X86_OP_REG:
+            dst_nm = cs_i.reg_name(ops[0].reg).lower()
+            dst_rb = _root_and_bits(dst_nm)
+            d_bits = dst_rb[1] if dst_rb else word_bits
+            dst_st = _get_reg(dst_nm)
+            if ops[1].type == cs_x86.X86_OP_IMM and dst_st[0] == "var":
+                imm_d = int(ops[1].imm)
+                if imm_d >= (1 << (d_bits - 1)):
+                    imm_d -= (1 << d_bits)
+                step_d = imm_d if mn == "add" else -imm_d
+                new_st = ("var", dst_st[1], int(dst_st[2]) + step_d, min(d_bits, int(dst_st[3])), dst_nm)
+                _set_reg(dst_nm, new_st)
+                if mn == "sub":
+                    last_cmp = (dst_st, int(ops[1].imm), d_bits)
+                continue
+            if mn == "add" and ops[1].type == cs_x86.X86_OP_REG:
+                rhs_st = _get_reg(cs_i.reg_name(ops[1].reg).lower())
+                if dst_st[0] == "tbl_load" and rhs_st[0] == "const":
+                    _set_reg(
+                        dst_nm,
+                        ("tbl_target", dst_st[1], dst_st[2], dst_st[3], dst_st[4], int(rhs_st[1]), dst_st[5], (dst_st[6], mi.rva)),
+                    )
+                    continue
+                if dst_st[0] == "const" and rhs_st[0] == "tbl_load":
+                    _set_reg(
+                        dst_nm,
+                        ("tbl_target", rhs_st[1], rhs_st[2], rhs_st[3], rhs_st[4], int(dst_st[1]), rhs_st[5], (rhs_st[6], mi.rva)),
+                    )
+                    continue
+            _set_reg(dst_nm, ("unknown",))
+            continue
+
+        if mn == "and" and len(ops) == 2 and ops[0].type == cs_x86.X86_OP_REG and ops[1].type == cs_x86.X86_OP_IMM:
+            # e.g. `and eax, 0xFFFFFFFF` / `and ecx, 0x3` bitmask Switch Bounds!!
+            dst_nm = cs_i.reg_name(ops[0].reg).lower()
+            dst_st = _get_reg(dst_nm)
+            imm_m = int(ops[1].imm) & mask
+            if dst_st[0] == "var":
+                if imm_m == 0xFFFFFFFF:
+                    _set_reg(dst_nm, ("var", dst_st[1], dst_st[2], min(32, int(dst_st[3])), dst_nm))
+                    continue
+                if 1 <= imm_m <= 255 and (imm_m & (imm_m + 1)) == 0 and int(dst_st[2]) == 0:
+                    # Power-of-2 mask `and reg, 0x7` bounds `reg` to `0..7` with no default branch needed
+                    root_c = str(dst_st[1])
+                    b_rec = bounds_by_root.setdefault(root_c, {"min": 0, "max": imm_m, "default_rva": None})
+                    b_rec["min"] = 0
+                    b_rec["max"] = imm_m if b_rec["max"] is None else min(b_rec["max"], imm_m)
+                    continue
+
+        # Any other instruction overwriting a register invalidates its symbolic value
+        if ops and ops[0].type == cs_x86.X86_OP_REG and mn not in ("test", "push"):
+            _set_reg(cs_i.reg_name(ops[0].reg).lower(), ("unknown",))
+
+    # Inspect the indirect `jmp` operand at `pc`
+    jmp_op = jmp_cs.operands[0]
+    target_desc: tuple[Any, ...] | None = None
+    if jmp_op.type == cs_x86.X86_OP_MEM:
+        pm = _parse_table_mem(jmp_cs, jmp_op.mem, pc, pc + jmp_cs.size)
+        if pm is not None and pm[2] in (4, 8):
+            idx_st_j, tbl_va_j, sc_j = pm
+            cap_r = int(idx_st_j[3]) if idx_st_j[0] == "idx1" else pc
+            disp_set = (int(idx_st_j[3]),) if idx_st_j[0] == "idx1" else ()
+            target_desc = ("tbl_target", idx_st_j, tbl_va_j, sc_j, False, 0, cap_r, disp_set)
+    elif jmp_op.type == cs_x86.X86_OP_REG:
+        rst = _get_reg(jmp_cs.reg_name(jmp_op.reg).lower())
+        if rst[0] == "tbl_target":
+            target_desc = rst
+        elif rst[0] == "tbl_load":
+            extra_d = (int(rst[1][3]), int(rst[6])) if rst[1][0] == "idx1" else (int(rst[6]),)
+            target_desc = ("tbl_target", rst[1], rst[2], rst[3], rst[4], 0, rst[5], extra_d)
+
+    if target_desc is None:
+        return None
+
+    _, idx_st_f, table_va, entry_sz, is_signed_off, add_base_va, capture_rva, disp_rvas_raw = target_desc
+    disp_rvas = set(int(x) for x in disp_rvas_raw)
+    byte_tbl_rva: int | None = None
+    if idx_st_f[0] == "idx1":
+        disp_rvas.add(int(idx_st_f[3]))
+        byte_tbl_rva = _va_to_rva(int(idx_st_f[2]), eff_base, sample)
+        if byte_tbl_rva is None:
+            return None
+        var_st = idx_st_f[1]
+    elif idx_st_f[0] == "var":
+        var_st = idx_st_f
+    else:
+        return None
+
+    _, root_reg, idx_delta, idx_bits, actual_reg = var_st
+    b_info = bounds_by_root.get(str(root_reg))
+    if b_info is None or b_info.get("max") is None:
+        return None
+
+    v_min = int(b_info["min"])
+    v_max = int(b_info["max"])
+    i_min = v_min + int(idx_delta)
+    i_max = v_max + int(idx_delta)
+    num_cases = i_max - i_min + 1
+    if i_min < 0 or num_cases < 2 or num_cases > 256:
+        return None
+
+    table_rva = _va_to_rva(int(table_va), eff_base, sample)
+    if table_rva is None:
+        return None
+
+    cases_out: list[tuple[int, int]] = []
+    for i_idx in range(i_min, i_max + 1):
+        case_val = i_idx - int(idx_delta)
+        if byte_tbl_rva is not None:
+            b_raw = image.read(byte_tbl_rva + i_idx, 1)
+            if not b_raw or len(b_raw) != 1:
+                return None
+            slot_idx = b_raw[0]
+        else:
+            slot_idx = i_idx
+
+        ent_rva = table_rva + slot_idx * int(entry_sz)
+        if not (0 <= ent_rva < sample.size_of_image):
+            return None
+        ent_bytes = image.read(ent_rva, int(entry_sz))
+        if not ent_bytes or len(ent_bytes) != int(entry_sz):
+            return None
+        if int(entry_sz) == 8:
+            raw_val = struct.unpack_from("<q" if is_signed_off else "<Q", ent_bytes, 0)[0]
+        else:
+            # On x64 `add rax, rbase` with RVA or signed PIC table offset: `<i` handles negative PIC offsets
+            # while positive ImageBase RVAs (< 2GB PE SizeOfImage) are identical under `<i` and `<I`!
+            fmt = "<i" if (is_signed_off or (is_64 and add_base_va != 0)) else "<I"
+            raw_val = struct.unpack_from(fmt, ent_bytes, 0)[0]
+
+        tgt_va = (int(add_base_va) + raw_val) & mask if add_base_va != 0 else (raw_val & mask)
+        tgt_rva = _va_to_rva(tgt_va, eff_base, sample)
+        if tgt_rva is None or not _is_code_rva(sample, tgt_rva) or tgt_rva in vm_enter_set:
+            return None
+        cases_out.append((case_val, tgt_rva))
+
+    default_rva = b_info.get("default_rva")
+    if default_rva is None:
+        # Bitmask-bounded full switch (e.g. `and ecx, 3`): last arm or first arm acts as fallback default
+        default_rva = cases_out[-1][1]
+    if not _is_code_rva(sample, int(default_rva)) or int(default_rva) in vm_enter_set:
+        return None
+
+    # Identify which register holds the live index AT `capture_rva`
+    # Note: if `capture_rva` is inside the same block or preceding block, `actual_reg` holds `root_reg + idx_delta`!
+    return {
+        "scrutinee_reg": str(actual_reg),
+        "scrutinee_bits": int(idx_bits),
+        "scrutinee_bias": -int(idx_delta),
+        "capture_rva": int(capture_rva),
+        "dispatch_rvas": sorted(disp_rvas),
+        "default_rva": int(default_rva),
+        "cases": cases_out,
+        "table_rva": int(table_rva),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -325,6 +757,8 @@ def recover_mutated_cfg(
     stubs_penetrated = 0
     fake_trailers_skipped = 0
     trampolines_folded = 0
+    jump_tables_recovered = 0
+    switch_cases_recovered = 0
     external_calls: list[dict[str, Any]] = []
     vm_calls: list[dict[str, Any]] = []
     truncated_budget = False
@@ -874,6 +1308,40 @@ def recover_mutated_cfg(
                             cs_insn=cs_ins, flow_kind="jmp", targets=(tgt_j,),
                         )
                         break
+                # 8b. Bounded x86 / x64 static switch jump table (`jmp [table + idx*4]` or `lea+movsxd+add+jmp reg`)
+                jt_res = _try_resolve_jump_table(
+                    pc,
+                    cs_ins,
+                    insn_by_rva,
+                    image,
+                    sample,
+                    eff_base,
+                    is_64,
+                    vm_enter_set,
+                )
+                if jt_res is not None:
+                    all_sw_tgts: list[int] = []
+                    for _cv, c_rva in jt_res["cases"]:
+                        if c_rva not in all_sw_tgts:
+                            all_sw_tgts.append(c_rva)
+                    if jt_res["default_rva"] not in all_sw_tgts:
+                        all_sw_tgts.append(jt_res["default_rva"])
+                    if all(_enqueue_leader(t_r) for t_r in all_sw_tgts):
+                        jump_tables_recovered += 1
+                        switch_cases_recovered += len(jt_res["cases"])
+                        insn_by_rva[pc] = _MutInsn(
+                            rva=pc,
+                            size=cs_ins.size,
+                            next_rva=next_pc,
+                            mn="jmp",
+                            op_str=op_s,
+                            cs_insn=cs_ins,
+                            flow_kind="switch",
+                            targets=tuple(all_sw_tgts),
+                            synth_data=jt_res,
+                            comment=f"jump_table 0x{jt_res['table_rva']:X} ({len(jt_res['cases'])} cases)",
+                        )
+                        break
                 # Unresolved indirect `jmp reg` / `jmp [table]`
                 insn_by_rva[pc] = _MutInsn(
                     rva=pc, size=cs_ins.size, next_rva=next_pc, mn="jmp", op_str=op_s,
@@ -942,6 +1410,7 @@ def recover_mutated_cfg(
         f_kind = "ret"
         j_mn = ""
         s_ids: list[str] = []
+        sw_info_blk: dict[str, Any] | None = None
         while cur_p in insn_by_rva:
             mi = insn_by_rva[cur_p]
             b_insns.append(mi)
@@ -958,6 +1427,27 @@ def recover_mutated_cfg(
                 j_mn = mi.mn
                 if len(mi.targets) == 2 and mi.targets[0] in bid_by_rva and mi.targets[1] in bid_by_rva:
                     s_ids = [bid_by_rva[mi.targets[0]], bid_by_rva[mi.targets[1]]]
+                else:
+                    f_kind = "trap"
+                    truncated_budget = True
+                break
+            if mi.flow_kind == "switch":
+                def_r = int(mi.synth_data.get("default_rva", -1))
+                raw_cases = list(mi.synth_data.get("cases") or [])
+                if def_r in bid_by_rva and all(tr in bid_by_rva for _cv, tr in raw_cases):
+                    f_kind = "switch"
+                    def_bid_s = bid_by_rva[def_r]
+                    c_bids = [(int(cv), bid_by_rva[tr]) for cv, tr in raw_cases]
+                    for _cv, tb_s in c_bids:
+                        if tb_s not in s_ids:
+                            s_ids.append(tb_s)
+                    if def_bid_s not in s_ids:
+                        s_ids.append(def_bid_s)
+                    sw_info_blk = {
+                        **mi.synth_data,
+                        "default_bid": def_bid_s,
+                        "case_bids": c_bids,
+                    }
                 else:
                     f_kind = "trap"
                     truncated_budget = True
@@ -983,6 +1473,7 @@ def recover_mutated_cfg(
             flow_kind=f_kind,
             jcc_mn=j_mn,
             succ_ids=s_ids,
+            switch_info=sw_info_blk,
         )
 
     def _recompute_mblock_preds() -> None:
@@ -1034,6 +1525,7 @@ def recover_mutated_cfg(
                 mb_a.flow_kind = mb_b.flow_kind
                 mb_a.jcc_mn = mb_b.jcc_mn
                 mb_a.succ_ids = list(mb_b.succ_ids)
+                mb_a.switch_info = mb_b.switch_info
                 del mblocks[tgt_id]
                 _recompute_mblock_preds()
                 coalesced = True
@@ -1055,8 +1547,8 @@ def recover_mutated_cfg(
         liv = semantics.chain_liveness(core_list, arch=sample.arch)
         clean_list: list[_MutInsn] = []
         for mi, tagged in zip(mb.raw_insns, liv.tagged_insns):
-            # Always keep explicit block terminators (`jcc`, `ret`, `trap`, `tail_*`)
-            if tagged.is_live or mi.flow_kind in ("jcc", "ret", "trap") or mi.synth_kind.startswith("tail_"):
+            # Always keep explicit block terminators (`jcc`, `switch`, `ret`, `trap`, `tail_*`)
+            if tagged.is_live or mi.flow_kind in ("jcc", "switch", "ret", "trap") or mi.synth_kind.startswith("tail_"):
                 if mi.mn == "nop" and not mi.synth_kind:
                     continue
                 clean_list.append(mi)
@@ -1067,6 +1559,7 @@ def recover_mutated_cfg(
         "sample": sample,
         "image": image,
         "effective_base": eff_base,
+        "_ctx": ctx,
         "arch": sample.arch,
         "fn_rva": fn_rva,
         "blocks": ordered_blocks,
@@ -1076,6 +1569,8 @@ def recover_mutated_cfg(
         "trampolines_folded": trampolines_folded,
         "stubs_penetrated": stubs_penetrated,
         "fake_trailers_skipped": fake_trailers_skipped,
+        "jump_tables_recovered": jump_tables_recovered,
+        "switch_cases_recovered": switch_cases_recovered,
         "external_calls": external_calls,
         "vm_calls": vm_calls,
         "is_complete": (not truncated_budget) and bool(ordered_blocks),
@@ -1464,9 +1959,42 @@ def lift_mutated_cfg_to_vir(
         ins_list = mb.clean_insns
         idx_i = 0
         has_term = False
+        sw_meta = mb.switch_info if mb.flow_kind == "switch" else None
+        sw_capture_rva = int(sw_meta["capture_rva"]) if (sw_meta and "capture_rva" in sw_meta) else -1
+        sw_dispatch_rvas = {int(r_x) for r_x in (sw_meta.get("dispatch_rvas") or ())} if sw_meta else set()
+        captured_sw_scrut: optimizer.Operand | None = None
+
         while idx_i < len(ins_list):
             mi = ins_list[idx_i]
             idx_i += 1
+
+            if sw_meta is not None and mi.rva == sw_capture_rva and captured_sw_scrut is None:
+                s_bits = int(sw_meta.get("scrutinee_bits") or word_bits)
+                raw_sc, _ = _read_reg(str(sw_meta["scrutinee_reg"]))
+                if s_bits < word_bits:
+                    raw_sc = _emit_bin("&", raw_sc, (1 << s_bits) - 1, s_bits)
+                s_bias = int(sw_meta.get("scrutinee_bias") or 0)
+                captured_sw_scrut = _emit_bin("+", raw_sc, s_bias, s_bits) if s_bias != 0 else raw_sc
+
+            if mi.rva in sw_dispatch_rvas and mi.flow_kind != "switch":
+                continue
+
+            if mi.flow_kind == "switch" and sw_meta is not None:
+                s_bits = int(sw_meta.get("scrutinee_bits") or word_bits)
+                scrut_v = captured_sw_scrut
+                if scrut_v is None:
+                    raw_sc, _ = _read_reg(str(sw_meta["scrutinee_reg"]))
+                    if s_bits < word_bits:
+                        raw_sc = _emit_bin("&", raw_sc, (1 << s_bits) - 1, s_bits)
+                    s_bias = int(sw_meta.get("scrutinee_bias") or 0)
+                    scrut_v = _emit_bin("+", raw_sc, s_bias, s_bits) if s_bias != 0 else raw_sc
+                def_bid = str(sw_meta["default_bid"])
+                case_bids = [(int(cv), str(tb)) for cv, tb in sw_meta["case_bids"]]
+                cur_insns.append(
+                    optimizer.VirInsn("SWITCH", dst=None, args=[scrut_v, def_bid, *case_bids], bits=s_bits)
+                )
+                has_term = True
+                break
 
             # Handle synthetic Penetration / Trampoline nodes first
             if mi.synth_kind == "data_mov":
@@ -1929,6 +2457,8 @@ def deobfuscate_mutated_function(
     max_blocks: int = 128,
     ctx: core.AnalysisContext | None = None,
     authority: namer.SymbolAuthority | None = None,
+    typed_c: bool = False,
+    de_ssa: bool = False,
 ) -> dict[str, Any]:
     """End-to-end read-only deobfuscation of a mutated native/hybrid x86 or x64 function."""
     t0 = time.perf_counter()
@@ -1942,6 +2472,7 @@ def deobfuscate_mutated_function(
         ctx=ctx,
         authority=authority,
     )
+    eff_ctx = ctx if ctx is not None else cfg_rep.get("_ctx")
     vir_fn = lift_mutated_cfg_to_vir(cfg_rep, func_name=func_name)
 
     # Track original top-level `jcc` block IDs (excluding micro-diamond `_m<N>_` blocks)
@@ -1962,7 +2493,36 @@ def deobfuscate_mutated_function(
     if pre_opt_br_total > post_opt_br_total and opaque_branches_folded == 0:
         opaque_branches_folded = pre_opt_br_total - post_opt_br_total
 
-    pseudo_c = codegen.emit_pseudo_c(vir_fn)
+    type_info_obj: Any = None
+    type_info_dict: dict[str, Any] | None = None
+    reconstructed_structs: list[dict[str, Any]] = []
+    try:
+        from . import typing_pass as _typing_pass  # type: ignore[attr-defined]
+        type_info_obj = _typing_pass.infer_function_types(vir_fn, ctx=eff_ctx)
+        if hasattr(type_info_obj, "to_dict"):
+            type_info_dict = type_info_obj.to_dict()
+            reconstructed_structs = list(type_info_dict.get("structs") or [])
+    except Exception:
+        type_info_obj = None
+
+    sig_params = inspect.signature(codegen.emit_pseudo_c).parameters
+    if "typed" in sig_params and "de_ssa" in sig_params:
+        extra_kw: dict[str, Any] = {}
+        if "ctx" in sig_params:
+            extra_kw["ctx"] = eff_ctx
+        if "type_info" in sig_params and type_info_obj is not None:
+            extra_kw["type_info"] = type_info_obj
+        typed_pseudo_c = codegen.emit_pseudo_c(vir_fn, typed=True, de_ssa=True, **extra_kw)
+        if typed_c:
+            pseudo_c = typed_pseudo_c
+        elif de_ssa:
+            pseudo_c = codegen.emit_pseudo_c(vir_fn, typed=False, de_ssa=True, **extra_kw)
+        else:
+            pseudo_c = codegen.emit_pseudo_c(vir_fn)
+    else:
+        pseudo_c = codegen.emit_pseudo_c(vir_fn)
+        typed_pseudo_c = pseudo_c
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     cleaned_blocks_out = [
@@ -1998,12 +2558,17 @@ def deobfuscate_mutated_function(
         "opaque_branches_folded": int(opaque_branches_folded),
         "stubs_penetrated": int(cfg_rep["stubs_penetrated"]),
         "fake_trailers_skipped": int(cfg_rep["fake_trailers_skipped"]),
+        "jump_tables_recovered": int(cfg_rep.get("jump_tables_recovered") or 0),
+        "switch_cases_recovered": int(cfg_rep.get("switch_cases_recovered") or 0),
         "elapsed_ms": elapsed_ms,
     }
 
     return {
         "function": vir_fn.to_dict(),
         "pseudo_c": pseudo_c,
+        "typed_pseudo_c": typed_pseudo_c,
+        "type_info": type_info_dict,
+        "reconstructed_structs": reconstructed_structs,
         "fidelity": vir_fn.fidelity,
         "cleaned_blocks": cleaned_blocks_out,
         "deobfuscation_stats": stats,

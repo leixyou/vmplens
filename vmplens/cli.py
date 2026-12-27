@@ -889,9 +889,12 @@ def cmd_emulate(args) -> int:
 
 def cmd_decompile(args) -> int:
     from . import codegen as cg_mod
+    from . import exporters as exp_mod
 
     at_list = [x.strip() for x in args.at.split(",") if x.strip()] if args.at else None
     top_k = args.top_triage if args.top_triage > 0 else (1 if not at_list else 0)
+    use_typed = bool(getattr(args, "typed", False))
+    use_de_ssa = True if getattr(args, "de_ssa", False) else None
     rep = cg_mod.decompile_batch(
         args.pe,
         image_path=args.image,
@@ -905,12 +908,25 @@ def cmd_decompile(args) -> int:
         out_c_path=args.out_c,
         out_pe_path=args.out_pe,
         api_mocks=getattr(args, "api_mocks", None),
+        typed_c=use_typed,
+        de_ssa=use_de_ssa,
     )
     print(f"sample       : {rep['sample']} ({rep['arch']})  decompiled={rep['decompiled_count']}")
     if rep.get("devirt_pe"):
         dp = rep["devirt_pe"]
         print(f"devirt_pe    : {dp['out_pe_path']}  section={dp['devirt_section_rva']} "
               f"patched_callsites={len(dp['patched_callsites'])}")
+    if getattr(args, "export_dir", None):
+        ctx = core.build_context(args.pe, args.image, verbose=False)
+        fmts = [x.strip() for x in (getattr(args, "export_formats", "") or "").split(",") if x.strip()]
+        bundle = exp_mod.write_annotation_bundle(
+            args.export_dir,
+            ctx=ctx,
+            decompiled_items=rep.get("functions") or [],
+            formats=fmts or ("ida", "ghidra", "binja", "header", "markdown", "json"),
+        )
+        rep["exported_bundle"] = bundle
+        print(f"export_bundle: {args.export_dir} ({len(bundle)} files)")
     print("\n" + rep["combined_pseudo_c"].rstrip())
     if args.out:
         out_p = Path(args.out)
@@ -921,8 +937,11 @@ def cmd_decompile(args) -> int:
 
 
 def cmd_deobfuscate(args) -> int:
+    from . import exporters as exp_mod
     from . import mutation as mut_mod
 
+    use_typed = bool(getattr(args, "typed", False))
+    use_de_ssa = bool(getattr(args, "de_ssa", False) or use_typed)
     rep = mut_mod.deobfuscate_mutated_function(
         args.pe,
         args.at,
@@ -931,6 +950,8 @@ def cmd_deobfuscate(args) -> int:
         func_name=args.name,
         max_insns=args.max_insns,
         max_blocks=args.max_blocks,
+        typed_c=use_typed,
+        de_ssa=use_de_ssa,
     )
     fn_info = rep.get("function") or {}
     st = rep.get("deobfuscation_stats") or {}
@@ -941,19 +962,70 @@ def cmd_deobfuscate(args) -> int:
     )
     print(
         f"cfg_folding  : jmps={st.get('jmp_chains_folded')}  trampolines={st.get('trampolines_folded')}  "
-        f"opaque_preds={st.get('opaque_branches_folded')}  stubs={st.get('stubs_penetrated')}"
+        f"opaque_preds={st.get('opaque_branches_folded')}  stubs={st.get('stubs_penetrated')}  "
+        f"jump_tables={st.get('jump_tables_recovered', 0)}"
     )
-    print("\n" + rep["pseudo_c"].rstrip())
+    c_out = (rep.get("typed_pseudo_c") or rep["pseudo_c"]) if use_typed else rep["pseudo_c"]
+    clean_rep = {k: v for k, v in rep.items() if not k.startswith("_")}
+    if getattr(args, "export_dir", None):
+        ctx = core.build_context(args.pe, args.image, verbose=False)
+        fmts = [x.strip() for x in (getattr(args, "export_formats", "") or "").split(",") if x.strip()]
+        bundle = exp_mod.write_annotation_bundle(
+            args.export_dir,
+            ctx=ctx,
+            decompiled_items=[clean_rep],
+            formats=fmts or ("ida", "ghidra", "binja", "header", "markdown", "json"),
+        )
+        clean_rep["exported_bundle"] = bundle
+        print(f"export_bundle: {args.export_dir} ({len(bundle)} files)")
+    print("\n" + c_out.rstrip())
     if getattr(args, "out_c", None):
         out_cp = Path(args.out_c)
         out_cp.parent.mkdir(parents=True, exist_ok=True)
-        out_cp.write_text(rep["pseudo_c"], encoding="utf-8")
+        out_cp.write_text(c_out, encoding="utf-8")
         print(f"\nwrote {out_cp}")
     if args.out:
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        clean_rep = {k: v for k, v in rep.items() if not k.startswith("_")}
         out_p.write_text(json.dumps(clean_rep, indent=2), encoding="utf-8")
+        print(f"\nwrote {out_p}")
+    return 0
+
+
+def cmd_callgraph(args) -> int:
+    from . import query_ops as q_mod
+
+    ctx = core.build_context(args.pe, args.image, verbose=False)
+    rep = q_mod.analyze_static_callgraph(
+        ctx,
+        args.pe,
+        image_path=args.image,
+        lab_dir=args.lab,
+        from_rva=args.from_rva,
+        target_api_domain=args.domain,
+        max_depth=args.max_depth,
+        max_nodes=args.max_nodes,
+    )
+    print(f"sample       : {Path(args.pe).name} ({ctx.sample.arch.value})")
+    print(
+        f"callgraph    : nodes={rep.get('node_count', len(rep.get('nodes') or []))}  "
+        f"edges={rep.get('edge_count', len(rep.get('edges') or []))}  "
+        f"sccs={len(rep.get('strongly_connected_components') or [])}  "
+        f"topo_order={len(rep.get('bottom_up_order') or [])}  "
+        f"sink_paths={len(rep.get('paths_to_sinks') or [])}"
+    )
+    for p in (rep.get("paths_to_sinks") or [])[:10]:
+        chain = " -> ".join(str(x) for x in (p.get("path") or []))
+        print(f"   [{p.get('domain') or '-'}] {p.get('sink') or ''}: {chain}")
+    if getattr(args, "out_mermaid", None) and rep.get("mermaid_graph"):
+        out_mp = Path(args.out_mermaid)
+        out_mp.parent.mkdir(parents=True, exist_ok=True)
+        out_mp.write_text(rep["mermaid_graph"], encoding="utf-8")
+        print(f"\nwrote {out_mp}")
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"\nwrote {out_p}")
     return 0
 
@@ -1316,6 +1388,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--context", default=None, help="optional JSON context snapshot file")
     sp.add_argument("--api-mocks", default=None, help="optional JSON file or inline JSON for deterministic offline API mock replay")
     sp.add_argument("--no-explore", action="store_true", help="disable multi-branch concolic exploration")
+    sp.add_argument("--typed", action="store_true", help="emit typed, struct/array-recovered, De-SSA Pseudo-C (v1.18)")
+    sp.add_argument("--de-ssa", action="store_true", help="eliminate SSA PHI comments into clean C edge assignments (v1.18)")
+    sp.add_argument("--export-dir", default=None, help="optional output directory for read-only IDA/Ghidra/Binja/C99/Markdown annotation bundle (v1.18)")
+    sp.add_argument("--export-formats", default="ida,ghidra,binja,header,markdown,json", help="comma-separated formats for --export-dir")
     sp.add_argument("--out-c", default=None, help="output path for combined Pseudo-C (.c) file")
     sp.add_argument("--out-pe", default=None, help="output path for standalone .devirt PE (ready for IDA/Ghidra F5)")
     sp.add_argument("--out", default=None, help="optional JSON report output file")
@@ -1328,9 +1404,24 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--name", default=None, help="optional symbol name for emitted Pseudo-C function")
     sp.add_argument("--max-insns", type=int, default=800, help="maximum instructions to decode across CFG blocks (default: 800)")
     sp.add_argument("--max-blocks", type=int, default=128, help="maximum basic blocks to recover (default: 128)")
+    sp.add_argument("--typed", action="store_true", help="emit typed, struct/array-recovered, De-SSA Pseudo-C (v1.18)")
+    sp.add_argument("--de-ssa", action="store_true", help="eliminate SSA PHI comments into clean C edge assignments (v1.18)")
+    sp.add_argument("--export-dir", default=None, help="optional output directory for read-only IDA/Ghidra/Binja/C99/Markdown annotation bundle (v1.18)")
+    sp.add_argument("--export-formats", default="ida,ghidra,binja,header,markdown,json", help="comma-separated formats for --export-dir")
     sp.add_argument("--out-c", default=None, help="optional output path for deobfuscated Pseudo-C (.c) file")
     sp.add_argument("--out", default=None, help="optional JSON report output file")
     sp.set_defaults(func=cmd_deobfuscate)
+
+    sp = sub.add_parser("callgraph", help="unified static call-graph, Tarjan SCC, bottom-up order & sink-path analyzer (v1.18)")
+    common(sp)
+    sp.add_argument("--from-rva", default=None, help="optional root function RVA/VA for sink-path search")
+    sp.add_argument("--domain", default=None, help="optional target capability domain filter (e.g. HARDWARE_IO, CRYPTO_VERIFY)")
+    sp.add_argument("--max-depth", type=int, default=6, help="maximum call-path search depth (default: 6)")
+    sp.add_argument("--max-nodes", type=int, default=256, help="maximum call-graph nodes to include (default: 256)")
+    sp.add_argument("--lab", default=None, help="optional directory containing modules.json and DLLs")
+    sp.add_argument("--out-mermaid", default=None, help="optional output path for Mermaid flowchart (.mmd)")
+    sp.add_argument("--out", default=None, help="optional JSON report output file")
+    sp.set_defaults(func=cmd_callgraph)
 
     sp = sub.add_parser("snapshot-script", help="generate Frida or WinDbg context-capture script for target VM gates (v1.2)")
     common(sp)

@@ -87,6 +87,7 @@ if __package__:
     from . import devirt as devirt_mod  # noqa: E402
     from . import dumper as dumper_mod  # noqa: E402
     from . import emulate as emulate_mod  # noqa: E402
+    from . import exporters as exporters_mod  # noqa: E402
     from . import native_disasm as nd_mod  # noqa: E402
     from . import pipeline as pipeline_mod  # noqa: E402
     from . import query_ops as query_mod  # noqa: E402
@@ -103,6 +104,7 @@ else:  # pragma: no cover - script mode
     from vmplens import devirt as devirt_mod  # noqa: E402
     from vmplens import dumper as dumper_mod  # noqa: E402
     from vmplens import emulate as emulate_mod  # noqa: E402
+    from vmplens import exporters as exporters_mod  # noqa: E402
     from vmplens import native_disasm as nd_mod  # noqa: E402
     from vmplens import pipeline as pipeline_mod  # noqa: E402
     from vmplens import query_ops as query_mod  # noqa: E402
@@ -1007,6 +1009,10 @@ def vmp_decompile(
     out_c_path: str | None = None,
     out_pe_path: str | None = None,
     api_mocks: dict[str, Any] | list[dict[str, Any]] | str | None = None,
+    typed_c: bool = False,
+    de_ssa: bool | None = None,
+    export_dir: str | None = None,
+    export_formats: list[str] | None = None,
 ) -> dict[str, Any]:
     """PRIMARY AI tool to decompile VMProtect-virtualized functions (``VM_ENTER`` / ``VM_BRIDGE``)
     and mutated native/hybrid functions into readable structured Pseudo-C and resolved Win32/DLL
@@ -1018,7 +1024,11 @@ def vmp_decompile(
       - ``mode`` supports ``"auto"`` (default; automatically falls back to read-only ``"mutation"``
         CFG/SSA deobfuscation when ``at_rva`` is a non-``VM_ENTER`` native/mutated function),
         ``"emulate"``, ``"static"``, or ``"mutation"`` (read-only trampoline/stub/junk/MBA/opaque-predicate
-        deobfuscation of mutated x86/x64 functions).
+        & jump-table ``switch`` deobfuscation of mutated x86/x64 functions).
+      - Pass ``typed_c=True`` / ``de_ssa=True`` (v1.18) for 120+ Win32/CRT API signature propagation,
+        reconstructed C ``struct`` & array expressions, ``.rdata`` string/IOCTL enrichment, and PHI-free De-SSA C.
+      - Optionally pass ``export_dir`` (and ``export_formats``) to write strictly read-only IDAPython,
+        Ghidra, Binary Ninja, C99 ``.h`` header, and Markdown/JSON annotation bundles.
       - Works immediately WITHOUT prior Frida context capture: runs hardened ``Unicorn + Z3``
         concolic emulation (with CRT/Win32 ``api_models``, optional ``api_mocks``, and ``VJCC``
         Predicate Forcing) + 6-pass SSA deobfuscation, and automatically mounts companion
@@ -1056,7 +1066,16 @@ def vmp_decompile(
         lab_dir=eff_lab,
         ctx=ctx,
         api_mocks=api_mocks,
+        typed_c=typed_c,
+        de_ssa=de_ssa,
     )
+    if isinstance(rep, dict) and export_dir:
+        rep["exported_bundle"] = exporters_mod.write_annotation_bundle(
+            export_dir,
+            ctx=ctx,
+            decompiled_items=rep.get("functions") or [],
+            formats=export_formats or ("ida", "ghidra", "binja", "header", "markdown", "json"),
+        )
     if isinstance(rep, dict):
         rep["resolved_lab_dir"] = eff_lab
         rep["resolved_minidump_path"] = eff_dmp
@@ -1371,15 +1390,22 @@ def vmp_callgraph_neighbors(
     image_path: str | None = None,
     lab_dir: str | None = None,
     project_id: str | None = None,
+    target_api_domain: str | None = None,
+    include_topo_order: bool = False,
+    full_static_callgraph: bool = False,
 ) -> dict[str, Any]:
     """Trace direct callers, obfuscated internal stub callers (``INTERNAL_OBF_STUB``),
     outgoing ``.vmp* -> .text`` calls (``VM_SECTION_CALL``), devirtualized Pseudo-C callers
     (``DEVIRT_CALL``), indirect ``.rdata``/``.data`` function-pointer references, and internal
-    callees around a function RVA/VA."""
+    callees around a function RVA/VA.
+
+    Pass ``include_topo_order=True`` / ``target_api_domain=...`` or ``full_static_callgraph=True``
+    (v1.18) to attach Tarjan SCC recursion groups, leaf-first bottom-up decompilation order,
+    shortest call paths to external API capability sinks, and a quoted Mermaid ``flowchart LR``."""
     max_callers = _clamp_int(max_callers, 1, 200, 30)
     max_callees = _clamp_int(max_callees, 1, 200, 40)
     ctx = _get_cached_context(pe_path, image_path)
-    return query_mod.callgraph_neighbors(
+    rep = query_mod.callgraph_neighbors(
         ctx,
         pe_path,
         at_rva=at_rva,
@@ -1388,7 +1414,19 @@ def vmp_callgraph_neighbors(
         image_path=image_path,
         lab_dir=lab_dir,
         project_id=project_id,
+        target_api_domain=target_api_domain,
+        include_topo_order=include_topo_order,
     )
+    if full_static_callgraph and isinstance(rep, dict):
+        rep["static_callgraph"] = query_mod.analyze_static_callgraph(
+            ctx,
+            pe_path,
+            image_path=image_path,
+            lab_dir=lab_dir,
+            from_rva=at_rva,
+            target_api_domain=target_api_domain,
+        )
+    return rep
 
 
 @mcp.tool()

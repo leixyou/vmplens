@@ -550,6 +550,8 @@ def callgraph_neighbors(
     decompile_data: dict[str, Any] | None = None,
     project_id: str | None = None,
     workspace: Any = None,
+    target_api_domain: str | None = None,
+    include_topo_order: bool = False,
 ) -> dict[str, Any]:
     req_rva = norm_rva_in_ctx(at_rva, ctx)
     cg = get_or_build_callgraph_index(ctx)
@@ -614,7 +616,7 @@ def callgraph_neighbors(
         }
     except Exception:
         pass
-    return {
+    result_out: dict[str, Any] = {
         "requested_rva": f"0x{req_rva:X}",
         "function_rva": f"0x{fn_rva:X}",
         "total_callers": len(raw_callers) + len(obf_callers) + len(vm_callers) + len(devirt_callers),
@@ -628,6 +630,20 @@ def callgraph_neighbors(
         "internal_callees": callees_out,
         "function_summary": dis_summary,
     }
+    if target_api_domain is not None or include_topo_order:
+        cg_ext = analyze_static_callgraph(
+            ctx,
+            pe_path,
+            image_path=image_path,
+            lab_dir=lab_dir,
+            from_rva=fn_rva,
+            target_api_domain=target_api_domain,
+        )
+        result_out["paths_to_sinks"] = cg_ext.get("paths_to_sinks") or []
+        if include_topo_order:
+            result_out["bottom_up_order"] = cg_ext.get("bottom_up_order") or []
+            result_out["strongly_connected_components"] = cg_ext.get("strongly_connected_components") or []
+    return result_out
 
 
 def search_bytes_or_const(
@@ -1855,5 +1871,692 @@ def sweep_callsites(
         "callsites_by_target": grouped_hits,
         "argument_matrix": argument_matrix,
     }
+
+
+_HIGH_INTEREST_API_DOMAINS = frozenset({
+    "HARDWARE_IO",
+    "CRYPTO_VERIFY",
+    "NETWORK_IPC",
+    "UI_ERROR_SINK",
+    "ENV_PERSISTENCE",
+    "ANTI_ANALYSIS",
+})
+
+
+def _get_or_build_full_xrefs(
+    ctx: F.AnalysisContext,
+    pe_path: str | Path,
+    image_path: str | Path | None = None,
+    lab_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    lock = _ctx_cache_lock(ctx)
+    with lock:
+        cached = getattr(ctx, "_vmplens_xrefs_full", None)
+        if isinstance(cached, dict):
+            return cached
+    rep = xrefs_mod.build_xrefs(
+        pe_path,
+        image_path=image_path,
+        lab_dir=lab_dir,
+        query=None,
+        limit=0,
+        ctx=ctx,
+    )
+    with lock:
+        if getattr(ctx, "_vmplens_xrefs_full", None) is None:
+            setattr(ctx, "_vmplens_xrefs_full", rep)
+        return getattr(ctx, "_vmplens_xrefs_full", rep)
+
+
+def _tarjan_scc_iterative(
+    node_ids: list[str],
+    adj: dict[str, list[str]],
+    node_sort_key: dict[str, tuple[int, str]],
+) -> list[list[str]]:
+    """Deterministic iterative Tarjan Strongly Connected Components in O(V + E)."""
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    tarjan_stack: list[str] = []
+    sccs: list[list[str]] = []
+
+    for root in sorted(node_ids, key=lambda n: node_sort_key.get(n, (0, n))):
+        if root in indices:
+            continue
+        indices[root] = index_counter
+        lowlink[root] = index_counter
+        index_counter += 1
+        tarjan_stack.append(root)
+        on_stack.add(root)
+
+        work_stack: list[tuple[str, list[str], int]] = [
+            (root, [w for w in adj.get(root, ()) if w in node_sort_key], 0)
+        ]
+        while work_stack:
+            v, nbrs, idx = work_stack[-1]
+            if idx < len(nbrs):
+                work_stack[-1] = (v, nbrs, idx + 1)
+                w = nbrs[idx]
+                if w not in indices:
+                    indices[w] = index_counter
+                    lowlink[w] = index_counter
+                    index_counter += 1
+                    tarjan_stack.append(w)
+                    on_stack.add(w)
+                    work_stack.append((w, [x for x in adj.get(w, ()) if x in node_sort_key], 0))
+                elif w in on_stack:
+                    if indices[w] < lowlink[v]:
+                        lowlink[v] = indices[w]
+            else:
+                work_stack.pop()
+                if work_stack:
+                    parent = work_stack[-1][0]
+                    if lowlink[v] < lowlink[parent]:
+                        lowlink[parent] = lowlink[v]
+                if lowlink[v] == indices[v]:
+                    comp: list[str] = []
+                    while True:
+                        w = tarjan_stack.pop()
+                        on_stack.discard(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    comp.sort(key=lambda n: node_sort_key.get(n, (0, n)))
+                    sccs.append(comp)
+    return sccs
+
+
+def _sanitize_mermaid_label(text: str) -> str:
+    cleaned = (
+        str(text or "")
+        .replace("\\", "/")
+        .replace('"', "'")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("<", "(")
+        .replace(">", ")")
+        .replace("`", "'")
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:96] if len(cleaned) > 96 else cleaned
+
+
+def analyze_static_callgraph(
+    ctx: F.AnalysisContext,
+    pe_path: str | Path,
+    *,
+    image_path: str | Path | None = None,
+    lab_dir: str | Path | None = None,
+    from_rva: int | str | None = None,
+    target_api_domain: str | None = None,
+    max_depth: int = 6,
+    max_nodes: int = 256,
+) -> dict[str, Any]:
+    """Build a unified static call-graph across native `.text` functions, `.vmp*` mutated routines,
+    `VM_ENTER` hubs, C++ VMT virtual methods, and domain-classified external API sinks.
+
+    Computes:
+      1. ``strongly_connected_components`` (Tarjan SCCs with ``is_recursive`` cycle detection),
+      2. ``bottom_up_order`` (leaf-first topological decompilation order across the SCC condensation DAG),
+      3. ``paths_to_sinks`` (shortest static call chains to high-interest or filtered API domains),
+      4. ``mermaid_graph`` (quoted ``flowchart LR`` diagram ready for Markdown rendering).
+    """
+    from collections import deque
+    import heapq
+    from . import triage as triage_mod
+
+    eff_depth = max(1, min(32, int(max_depth or 6)))
+    eff_max_nodes = max(8, min(2048, int(max_nodes or 256)))
+
+    cg = get_or_build_callgraph_index(ctx)
+    xr = _get_or_build_full_xrefs(ctx, pe_path, image_path=image_path, lab_dir=lab_dir)
+
+    func_starts: list[int] = list(cg.get("func_starts") or [])
+    func_labels: dict[int, str] = dict(cg.get("func_labels") or {})
+    func_ends: dict[int, int] = dict(cg.get("func_ends") or {})
+    callees_of: dict[int, list[tuple[int, int]]] = cg.get("callees_of") or {}
+    obf_callers_of: dict[int, list[dict[str, Any]]] = cg.get("obf_callers_of") or {}
+    obf_stub_map: dict[int, int] = cg.get("obf_stub_map") or {}
+    vm_callers_of: dict[int, list[dict[str, Any]]] = cg.get("vm_callers_of") or {}
+
+    vmt_slot_methods_raw: dict[str, Any] = xr.get("vmt_slot_methods") or {}
+    vmt_rva_labels: dict[int, str] = {}
+    for slot_k, m_val in vmt_slot_methods_raw.items():
+        if isinstance(m_val, dict) and m_val.get("rva"):
+            try:
+                mr = int(str(m_val["rva"]), 0)
+                vmt_rva_labels[mr] = str(m_val.get("label") or f"vmt[{slot_k}]")
+            except ValueError:
+                pass
+        elif isinstance(m_val, list):
+            for item_m in m_val:
+                if isinstance(item_m, dict) and item_m.get("rva"):
+                    try:
+                        mr = int(str(item_m["rva"]), 0)
+                        vmt_rva_labels[mr] = str(item_m.get("label") or f"vmt[{slot_k}]")
+                    except ValueError:
+                        pass
+    for rva_k, lbl_v in func_labels.items():
+        if str(lbl_v).startswith("vmt["):
+            vmt_rva_labels.setdefault(rva_k, str(lbl_v))
+
+    vm_enter_rvas: set[int] = {ve.enter_rva for ve in (ctx.vm_enters or ())}
+    for vx in xr.get("vm_xrefs") or []:
+        if isinstance(vx, dict) and vx.get("vm_enter_rva"):
+            try:
+                vm_enter_rvas.add(int(str(vx["vm_enter_rva"]), 0))
+            except ValueError:
+                pass
+
+    nodes: dict[str, dict[str, Any]] = {}
+    edges: list[dict[str, Any]] = []
+    seen_edges: set[tuple[str, str, str]] = set()
+    adj: dict[str, list[str]] = {}
+    edge_kind_map: dict[tuple[str, str], str] = {}
+
+    def _ensure_internal_node(rva_val: int, *, preferred_kind: str | None = None, label_hint: str | None = None) -> str:
+        nid = f"0x{rva_val:X}"
+        sec = ctx.sample.section_of(rva_val)
+        is_vmp_sec = bool(sec is not None and (sec.name_is_anomalous or ".vmp" in sec.name.lower()))
+        if rva_val in vm_enter_rvas or preferred_kind == "vm_enter":
+            n_kind = "vm_enter"
+            default_lbl = f"vm_enter_{rva_val:X}"
+        elif rva_val in vmt_rva_labels or preferred_kind == "vmt_method":
+            n_kind = "vmt_method"
+            default_lbl = vmt_rva_labels.get(rva_val) or func_labels.get(rva_val) or f"vmt_sub_{rva_val:X}"
+        elif is_vmp_sec or preferred_kind == "mutated_function":
+            n_kind = "mutated_function"
+            default_lbl = func_labels.get(rva_val) or f"mut_sub_{rva_val:X}"
+        else:
+            n_kind = "native_function"
+            default_lbl = func_labels.get(rva_val) or f"sub_{rva_val:X}"
+
+        if nid not in nodes:
+            nodes[nid] = {
+                "id": nid,
+                "rva": nid,
+                "rva_int": rva_val,
+                "kind": n_kind,
+                "label": label_hint or default_lbl,
+                "section": sec.name if sec is not None else None,
+            }
+        else:
+            # Upgrade generic native_function kind if a stronger classification arrives
+            cur_k = nodes[nid]["kind"]
+            if cur_k == "native_function" and n_kind != "native_function":
+                nodes[nid]["kind"] = n_kind
+            if label_hint and str(nodes[nid]["label"]).startswith("sub_"):
+                nodes[nid]["label"] = label_hint
+        return nid
+
+    def _ensure_api_node(api_name: str, module_name: str = "", demangled: str | None = None) -> str:
+        clean_api = str(api_name or "").strip() or "unknown_api"
+        nid = f"api:{clean_api}"
+        if nid not in nodes:
+            dom, weight = triage_mod.classify_api_domain(clean_api, demangled)
+            nodes[nid] = {
+                "id": nid,
+                "rva": None,
+                "rva_int": 0x7FFFFFFF,
+                "kind": "external_api",
+                "api": clean_api,
+                "module": module_name,
+                "demangled": demangled,
+                "label": clean_api,
+                "domain": dom,
+                "domain_weight": weight,
+            }
+        return nid
+
+    def _add_edge(src_id: str, dst_id: str, kind: str, callsite_rva: str | None = None, extra: dict[str, Any] | None = None) -> None:
+        if src_id == dst_id and kind not in ("DIRECT_CALL", "INTERNAL_OBF_STUB", "MUTATED_CALL", "SELF_RECURSION"):
+            return
+        ek = (src_id, dst_id, kind)
+        if ek in seen_edges:
+            return
+        seen_edges.add(ek)
+        adj.setdefault(src_id, [])
+        if dst_id not in adj[src_id]:
+            adj[src_id].append(dst_id)
+        edge_kind_map.setdefault((src_id, dst_id), kind)
+        e_dict: dict[str, Any] = {"src": src_id, "dst": dst_id, "kind": kind}
+        if callsite_rva:
+            e_dict["callsite_rva"] = callsite_rva
+        if extra:
+            e_dict.update(extra)
+        edges.append(e_dict)
+
+    # 1. Populate discovered native & VMT functions + direct/obfuscated internal call edges
+    for fn_rva in func_starts:
+        _ensure_internal_node(fn_rva)
+    for v_rva, v_lbl in vmt_rva_labels.items():
+        _ensure_internal_node(v_rva, preferred_kind="vmt_method", label_hint=v_lbl)
+    for ve_rva in sorted(vm_enter_rvas):
+        _ensure_internal_node(ve_rva, preferred_kind="vm_enter")
+
+    for caller_rva, callee_list in callees_of.items():
+        src_id = _ensure_internal_node(caller_rva)
+        for callee_rva, cs_rva in callee_list:
+            dst_id = _ensure_internal_node(callee_rva)
+            _add_edge(src_id, dst_id, "DIRECT_CALL", callsite_rva=f"0x{cs_rva:X}")
+
+    #Also detect explicit self-recursion (`E8 <rel32>` targeting own `fn_rva`), which `_build_callgraph_index_locked` skips
+    mask = 0xFFFFFFFFFFFFFFFF if ctx.sample.arch is F.Arch.X64 else 0xFFFFFFFF
+    func_set = set(func_starts)
+    for sec in ctx.sample.sections:
+        if sec.name_is_anomalous or sec.name.lower() in (".rdata", ".data", ".rsrc", ".reloc", ".pdata", ".idata", ".edata", ".tls", ".bss"):
+            continue
+        raw_s = F.section_bytes(ctx.image, sec)
+        pos = 0
+        lim_s = len(raw_s) - 5
+        while pos < lim_s:
+            i = raw_s.find(b"\xe8", pos)
+            if i < 0 or i >= lim_s:
+                break
+            pos = i + 1
+            cs_rva = sec.va + i
+            rel = struct.unpack_from("<i", raw_s, i + 1)[0]
+            tgt = (cs_rva + 5 + rel) & mask
+            if tgt in func_set and func_starts:
+                idx_f = bisect_right(func_starts, cs_rva) - 1
+                if idx_f >= 0 and func_starts[idx_f] == tgt:
+                    end_f = func_ends.get(tgt)
+                    if (end_f is None or cs_rva < end_f) and (cs_rva - tgt <= 0x8000):
+                        self_id = _ensure_internal_node(tgt)
+                        _add_edge(self_id, self_id, "DIRECT_CALL", callsite_rva=f"0x{cs_rva:X}")
+
+    for target_rva, obf_list in obf_callers_of.items():
+        dst_id = _ensure_internal_node(target_rva)
+        for item in obf_list:
+            c_fn_s = item.get("caller_function")
+            stub_s = item.get("stub_rva")
+            cs_s = item.get("callsite_rva")
+            if stub_s:
+                try:
+                    stub_rva = int(str(stub_s), 0)
+                    mut_id = _ensure_internal_node(stub_rva, preferred_kind="mutated_function", label_hint=f"obf_stub_{stub_rva:X}")
+                    _add_edge(mut_id, dst_id, "INTERNAL_OBF_STUB", callsite_rva=stub_s)
+                    if c_fn_s:
+                        c_id = _ensure_internal_node(int(str(c_fn_s), 0))
+                        _add_edge(c_id, mut_id, "MUTATED_CALL", callsite_rva=cs_s)
+                except ValueError:
+                    pass
+            elif c_fn_s:
+                try:
+                    c_id = _ensure_internal_node(int(str(c_fn_s), 0))
+                    _add_edge(c_id, dst_id, "INTERNAL_OBF_STUB", callsite_rva=cs_s)
+                except ValueError:
+                    pass
+
+    # 2. Cross-section `.vmp*` mutated callers -> `.text` targets
+    for target_rva, vm_c_list in vm_callers_of.items():
+        dst_id = _ensure_internal_node(target_rva)
+        for item in vm_c_list[:8]:
+            cs_s = item.get("callsite_rva")
+            if not cs_s:
+                continue
+            try:
+                cs_int = int(str(cs_s), 0)
+            except ValueError:
+                continue
+            mut_src = _ensure_internal_node(cs_int, preferred_kind="mutated_function", label_hint=f"mut_site_{cs_int:X}")
+            _add_edge(mut_src, dst_id, str(item.get("edge_kind") or "VM_SECTION_CALL"), callsite_rva=cs_s)
+
+    # 3. `VM_ENTER` transitions & API calls from `xrefs`
+    for fn_item in xr.get("function_xrefs") or []:
+        if not isinstance(fn_item, dict) or not fn_item.get("function_rva"):
+            continue
+        try:
+            f_rva = int(str(fn_item["function_rva"]), 0)
+        except ValueError:
+            continue
+        f_lbl = str(fn_item.get("label") or "") or None
+        p_kind = "vmt_method" if (f_lbl and f_lbl.startswith("vmt[")) else None
+        src_id = _ensure_internal_node(f_rva, preferred_kind=p_kind, label_hint=f_lbl)
+
+        for vc in fn_item.get("vm_calls") or []:
+            if not isinstance(vc, dict) or not vc.get("vm_enter_rva"):
+                continue
+            try:
+                ve_int = int(str(vc["vm_enter_rva"]), 0)
+            except ValueError:
+                continue
+            ve_id = _ensure_internal_node(ve_int, preferred_kind="vm_enter")
+            _add_edge(
+                src_id,
+                ve_id,
+                "VM_ENTER_CALL",
+                callsite_rva=str(vc.get("callsite_rva") or ""),
+                extra={"pushed_key": vc.get("pushed_key")},
+            )
+
+        for ac in fn_item.get("api_calls") or []:
+            if not isinstance(ac, dict) or not ac.get("api"):
+                continue
+            api_id = _ensure_api_node(
+                str(ac["api"]),
+                module_name=str(ac.get("module") or ""),
+                demangled=ac.get("demangled"),
+            )
+            _add_edge(src_id, api_id, "API_CALL", callsite_rva=str(ac.get("callsite_rva") or ""))
+
+    for vx in xr.get("vm_xrefs") or []:
+        if not isinstance(vx, dict) or not vx.get("vm_enter_rva"):
+            continue
+        try:
+            ve_int = int(str(vx["vm_enter_rva"]), 0)
+        except ValueError:
+            continue
+        ve_id = _ensure_internal_node(ve_int, preferred_kind="vm_enter")
+        for cs in vx.get("callsites") or []:
+            if not isinstance(cs, dict):
+                continue
+            enc_s = cs.get("enclosing_function")
+            if enc_s:
+                try:
+                    c_id = _ensure_internal_node(int(str(enc_s), 0), label_hint=cs.get("function_label"))
+                    _add_edge(
+                        c_id,
+                        ve_id,
+                        "VM_ENTER_CALL",
+                        callsite_rva=str(cs.get("callsite_rva") or ""),
+                        extra={"pushed_key": cs.get("pushed_key")},
+                    )
+                except ValueError:
+                    pass
+
+    for ax in xr.get("api_xrefs") or []:
+        if not isinstance(ax, dict) or not ax.get("api"):
+            continue
+        api_id = _ensure_api_node(
+            str(ax["api"]),
+            module_name=str(ax.get("module") or ""),
+            demangled=ax.get("demangled"),
+        )
+        for cs in ax.get("callsites") or []:
+            if not isinstance(cs, dict):
+                continue
+            enc_s = cs.get("enclosing_function")
+            if enc_s:
+                try:
+                    c_id = _ensure_internal_node(int(str(enc_s), 0), label_hint=cs.get("function_label"))
+                    _add_edge(c_id, api_id, "API_CALL", callsite_rva=str(cs.get("callsite_rva") or ""))
+                except ValueError:
+                    pass
+
+    # Resolve optional `from_rva` anchor
+    resolved_from_id: str | None = None
+    if from_rva is not None:
+        req_from = norm_rva_in_ctx(from_rva, ctx)
+        cand_id = f"0x{req_from:X}"
+        if cand_id in nodes:
+            resolved_from_id = cand_id
+        elif func_starts:
+            idx_e = bisect_right(func_starts, req_from) - 1
+            if idx_e >= 0:
+                fn_c = func_starts[idx_e]
+                end_c = func_ends.get(fn_c)
+                if (end_c is None or req_from < end_c) and (req_from - fn_c <= 0x8000):
+                    resolved_from_id = _ensure_internal_node(fn_c)
+        if resolved_from_id is None:
+            resolved_from_id = _ensure_internal_node(req_from)
+
+    # 4. Tarjan Strongly Connected Components over internal functions/hubs
+    internal_ids = [nid for nid, meta in nodes.items() if meta["kind"] != "external_api"]
+    internal_sort_key = {nid: (int(nodes[nid]["rva_int"]), nid) for nid in internal_ids}
+    internal_adj: dict[str, list[str]] = {
+        nid: [dst for dst in adj.get(nid, ()) if dst in internal_sort_key]
+        for nid in internal_ids
+    }
+
+    raw_sccs = _tarjan_scc_iterative(internal_ids, internal_adj, internal_sort_key)
+    # Sort SCCs deterministically by smallest RVA member for clean reporting
+    raw_sccs.sort(key=lambda comp: internal_sort_key[comp[0]])
+
+    scc_of: dict[str, int] = {}
+    scc_records: list[dict[str, Any]] = []
+    recursive_scc_count = 0
+    for scc_idx, comp in enumerate(raw_sccs):
+        for nid in comp:
+            scc_of[nid] = scc_idx
+        is_rec = len(comp) > 1 or (comp[0] in internal_adj.get(comp[0], ()))
+        if is_rec:
+            recursive_scc_count += 1
+        scc_records.append({
+            "scc_id": scc_idx,
+            "nodes": comp,
+            "labels": [nodes[n]["label"] for n in comp],
+            "size": len(comp),
+            "is_recursive": is_rec,
+        })
+
+    # 5. Bottom-Up Topological Decompilation Order (callees / leaves FIRST, callers AFTER)
+    callee_sccs: dict[int, set[int]] = {i: set() for i in range(len(raw_sccs))}
+    caller_sccs: dict[int, set[int]] = {i: set() for i in range(len(raw_sccs))}
+    for u_id in internal_ids:
+        su = scc_of[u_id]
+        for v_id in internal_adj.get(u_id, ()):
+            sv = scc_of[v_id]
+            if su != sv:
+                callee_sccs[su].add(sv)
+                caller_sccs[sv].add(su)
+
+    rem_out_deg: dict[int, int] = {i: len(callee_sccs[i]) for i in range(len(raw_sccs))}
+    ready_heap: list[tuple[int, int]] = []
+    for s_id, deg in rem_out_deg.items():
+        if deg == 0:
+            min_rva = int(nodes[raw_sccs[s_id][0]]["rva_int"])
+            heapq.heappush(ready_heap, (min_rva, s_id))
+
+    bottom_up_order: list[str] = []
+    bottom_up_nodes: list[dict[str, Any]] = []
+    visited_sccs: set[int] = set()
+    while ready_heap:
+        _min_r, s_id = heapq.heappop(ready_heap)
+        if s_id in visited_sccs:
+            continue
+        visited_sccs.add(s_id)
+        rec_flag = scc_records[s_id]["is_recursive"]
+        for nid in raw_sccs[s_id]:
+            bottom_up_order.append(nid)
+            bottom_up_nodes.append({
+                "node": nid,
+                "label": nodes[nid]["label"],
+                "kind": nodes[nid]["kind"],
+                "scc_id": s_id,
+                "is_recursive": rec_flag,
+            })
+        for parent_scc in sorted(caller_sccs[s_id]):
+            rem_out_deg[parent_scc] -= 1
+            if rem_out_deg[parent_scc] == 0:
+                p_rva = int(nodes[raw_sccs[parent_scc][0]]["rva_int"])
+                heapq.heappush(ready_heap, (p_rva, parent_scc))
+
+    # 6. Shortest Static Call Paths to API Sinks (`paths_to_sinks`)
+    dom_filter = str(target_api_domain or "").strip().upper()
+    matching_api_sinks: set[str] = set()
+    for nid, meta in nodes.items():
+        if meta["kind"] != "external_api":
+            continue
+        dom = str(meta.get("domain") or "GENERAL_API").upper()
+        if dom_filter:
+            if dom == dom_filter or dom_filter in dom:
+                matching_api_sinks.add(nid)
+        elif dom in _HIGH_INTEREST_API_DOMAINS:
+            matching_api_sinks.add(nid)
+
+    if not matching_api_sinks and not dom_filter:
+        # Fallback when binary only imports general non-CRT APIs
+        for nid, meta in nodes.items():
+            if meta["kind"] == "external_api" and meta.get("domain") != "CRT_BOILERPLATE":
+                matching_api_sinks.add(nid)
+
+    in_deg_internal: dict[str, int] = {nid: 0 for nid in internal_ids}
+    for u_id in internal_ids:
+        for v_id in internal_adj.get(u_id, ()):
+            if v_id != u_id:
+                in_deg_internal[v_id] = in_deg_internal.get(v_id, 0) + 1
+
+    if resolved_from_id is not None:
+        bfs_roots = [resolved_from_id]
+    else:
+        zero_in = sorted(
+            [nid for nid in internal_ids if in_deg_internal.get(nid, 0) == 0 and adj.get(nid)],
+            key=lambda n: internal_sort_key[n],
+        )
+        vmt_and_vm = sorted(
+            [nid for nid in internal_ids if nodes[nid]["kind"] in ("vmt_method", "vm_enter") and adj.get(nid)],
+            key=lambda n: internal_sort_key[n],
+        )
+        bfs_roots = list(dict.fromkeys([*zero_in, *vmt_and_vm]))
+        if not bfs_roots:
+            bfs_roots = sorted([nid for nid in internal_ids if adj.get(nid)], key=lambda n: internal_sort_key[n])[:32]
+
+    paths_to_sinks: list[dict[str, Any]] = []
+    seen_root_sink: set[tuple[str, str]] = set()
+
+    for root_id in bfs_roots[:64]:
+        q_bfs: deque[tuple[str, list[str]]] = deque([(root_id, [root_id])])
+        vis_from_root: set[str] = {root_id}
+        while q_bfs:
+            cur_n, cur_path = q_bfs.popleft()
+            hops = len(cur_path) - 1
+            if hops >= eff_depth:
+                continue
+            for nxt_n in adj.get(cur_n, ()):
+                if nxt_n in matching_api_sinks:
+                    rs_key = (root_id, nxt_n)
+                    if rs_key not in seen_root_sink:
+                        seen_root_sink.add(rs_key)
+                        full_p = [*cur_path, nxt_n]
+                        sink_meta = nodes[nxt_n]
+                        paths_to_sinks.append({
+                            "source": root_id,
+                            "source_label": nodes[root_id]["label"],
+                            "sink_api": sink_meta["api"],
+                            "sink_node": nxt_n,
+                            "domain": sink_meta["domain"],
+                            "domain_weight": sink_meta["domain_weight"],
+                            "hop_count": len(full_p) - 1,
+                            "path": full_p,
+                            "path_labels": [nodes[p]["label"] for p in full_p],
+                            "edge_kinds": [edge_kind_map.get((full_p[i], full_p[i + 1]), "DIRECT_CALL") for i in range(len(full_p) - 1)],
+                        })
+                    continue
+                if nxt_n not in vis_from_root and nodes.get(nxt_n, {}).get("kind") != "external_api":
+                    vis_from_root.add(nxt_n)
+                    q_bfs.append((nxt_n, [*cur_path, nxt_n]))
+
+    paths_to_sinks.sort(key=lambda p: (p["hop_count"], -float(p["domain_weight"]), p["source"], p["sink_api"]))
+
+    # 7. Select bounded active node set (<= eff_max_nodes) & render valid quoted Mermaid `flowchart LR`
+    selected_ids: list[str] = []
+    selected_set: set[str] = set()
+
+    def _select_node(nid: str) -> None:
+        if nid in nodes and nid not in selected_set and len(selected_ids) < eff_max_nodes:
+            selected_set.add(nid)
+            selected_ids.append(nid)
+
+    if resolved_from_id:
+        _select_node(resolved_from_id)
+    for p_item in paths_to_sinks[:40]:
+        for p_nid in p_item["path"]:
+            _select_node(p_nid)
+    for scc_r in scc_records:
+        if scc_r["is_recursive"]:
+            for r_nid in scc_r["nodes"]:
+                _select_node(r_nid)
+    if resolved_from_id:
+        # Expand local BFS neighborhood around `from_rva`
+        q_loc: deque[tuple[str, int]] = deque([(resolved_from_id, 0)])
+        while q_loc and len(selected_ids) < eff_max_nodes:
+            cn, cd = q_loc.popleft()
+            if cd >= eff_depth:
+                continue
+            for nb in adj.get(cn, ()):
+                if nb not in selected_set:
+                    _select_node(nb)
+                    if nodes[nb]["kind"] != "external_api":
+                        q_loc.append((nb, cd + 1))
+    for nid in internal_ids:
+        if len(selected_ids) >= eff_max_nodes:
+            break
+        if adj.get(nid) or in_deg_internal.get(nid, 0) > 0 or len(internal_ids) <= eff_max_nodes:
+            _select_node(nid)
+    for nid in sorted(matching_api_sinks):
+        if len(selected_ids) >= eff_max_nodes:
+            break
+        _select_node(nid)
+
+    mermaid_id_of: dict[str, str] = {}
+    mermaid_lines: list[str] = ["flowchart LR"]
+    api_seq = 0
+    for nid in selected_ids:
+        meta = nodes[nid]
+        k = meta["kind"]
+        if k == "external_api":
+            api_seq += 1
+            mid = f"API_{api_seq}"
+            lbl_txt = _sanitize_mermaid_label(f"{meta['api']} [{meta['domain']}]")
+        else:
+            rva_hex = str(meta["rva"]).replace("0x", "")
+            mid = f"N_{rva_hex}"
+            lbl_base = str(meta["label"])
+            if meta["rva"] and meta["rva"].lower() not in lbl_base.lower():
+                lbl_base = f"{lbl_base} ({meta['rva']})"
+            if k in ("vm_enter", "vmt_method", "mutated_function"):
+                lbl_base = f"{lbl_base} [{k}]"
+            lbl_txt = _sanitize_mermaid_label(lbl_base)
+        mermaid_id_of[nid] = mid
+        mermaid_lines.append(f'    {mid}["{lbl_txt}"]')
+
+    emitted_m_edges: set[tuple[str, str, str]] = set()
+    for e_item in edges:
+        s_id, d_id, e_kind = e_item["src"], e_item["dst"], e_item["kind"]
+        if s_id in mermaid_id_of and d_id in mermaid_id_of:
+            mk = (s_id, d_id, e_kind)
+            if mk in emitted_m_edges:
+                continue
+            emitted_m_edges.add(mk)
+            ms, md_id = mermaid_id_of[s_id], mermaid_id_of[d_id]
+            if e_kind == "DIRECT_CALL":
+                mermaid_lines.append(f"    {ms} --> {md_id}")
+            else:
+                elbl = _sanitize_mermaid_label(e_kind)
+                mermaid_lines.append(f'    {ms} -->|"{elbl}"| {md_id}')
+
+    kind_counts: dict[str, int] = {}
+    for meta in nodes.values():
+        kk = meta["kind"]
+        kind_counts[kk] = kind_counts.get(kk, 0) + 1
+
+    return {
+        "sample": str(ctx.sample.path),
+        "arch": ctx.sample.arch.value,
+        "effective_image_base": f"0x{ctx.effective_base:X}",
+        "from_rva": resolved_from_id,
+        "target_api_domain": dom_filter or None,
+        "max_depth": eff_depth,
+        "summary": {
+            "total_nodes": len(nodes),
+            "exported_nodes": len(selected_ids),
+            "total_edges": len(edges),
+            "node_counts_by_kind": kind_counts,
+            "scc_count": len(scc_records),
+            "recursive_scc_count": recursive_scc_count,
+            "paths_to_sinks_count": len(paths_to_sinks),
+        },
+        "nodes": [nodes[nid] for nid in selected_ids],
+        "edges": [e for e in edges if e["src"] in selected_set and e["dst"] in selected_set],
+        "strongly_connected_components": scc_records,
+        "recursive_components": [s for s in scc_records if s["is_recursive"]],
+        "bottom_up_order": bottom_up_order,
+        "bottom_up_nodes": bottom_up_nodes,
+        "paths_to_sinks": paths_to_sinks[:100],
+        "mermaid_graph": "\n".join(mermaid_lines),
+    }
+
 
 

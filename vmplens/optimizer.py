@@ -1274,7 +1274,14 @@ def _pass2_fold_universal_and_mba(fn: VirFunction) -> None:
                 norm_op = normalize_rel_op(ins.subop)
                 lhs_s = simplify_mba_and_universal(_op_to_sym(ins.args[0], ins.bits))
                 rhs_s = simplify_mba_and_universal(_op_to_sym(ins.args[1], ins.bits))
-                if (
+                diff_s = simplify_mba_and_universal(semantics.SymBin("-", lhs_s, rhs_s, ins.bits))
+                if isinstance(diff_s, semantics.SymConst) and (diff_s.val & ((1 << ins.bits) - 1)) == 0:
+                    l_op: Operand = 0
+                    r_op: Operand = 0
+                elif norm_op in ("==", "!=") and isinstance(diff_s, semantics.SymConst):
+                    l_op = diff_s.val & ((1 << ins.bits) - 1)
+                    r_op = 0
+                elif (
                     norm_op in ("==", "!=")
                     and isinstance(rhs_s, semantics.SymConst)
                     and rhs_s.val == 0

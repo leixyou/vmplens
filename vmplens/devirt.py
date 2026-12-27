@@ -119,6 +119,10 @@ class _VmExecState:
     cf_val: int | None = None
     cf_ast: semantics.SymExpr | None = None
     stack_range: tuple[int, int] = (0x60000, 0x180000)
+    ext_mem_bytes: dict[int, int] = field(default_factory=dict)
+    mock_mem_addrs: set[int] = field(default_factory=set)
+    sym_conc_hints: dict[str, int] = field(default_factory=dict)
+    last_error_val: int = 0
 
     def clone(self) -> _VmExecState:
         return _VmExecState(
@@ -139,7 +143,134 @@ class _VmExecState:
             cf_val=self.cf_val,
             cf_ast=self.cf_ast,
             stack_range=self.stack_range,
+            ext_mem_bytes=dict(self.ext_mem_bytes),
+            mock_mem_addrs=set(self.mock_mem_addrs),
+            sym_conc_hints=dict(self.sym_conc_hints),
+            last_error_val=self.last_error_val,
         )
+
+
+def _is_mock_mem_range(state: _VmExecState, addr: int, width_bytes: int) -> bool:
+    if width_bytes <= 0 or not state.mock_mem_addrs:
+        return False
+    return any((addr + k) in state.mock_mem_addrs for k in range(width_bytes))
+
+
+def _read_ext_mem_int(state: _VmExecState, addr: int, width_bytes: int) -> int | None:
+    if width_bytes <= 0 or not state.ext_mem_bytes:
+        return None
+    if all((addr + k) in state.ext_mem_bytes for k in range(width_bytes)):
+        return int.from_bytes(bytes(state.ext_mem_bytes[addr + k] for k in range(width_bytes)), "little")
+    return None
+
+
+def _write_ext_mem_bytes_to_state(
+    state: _VmExecState,
+    va: int,
+    payload: bytes,
+    *,
+    full_bits: int,
+    full_mask: int,
+    word_size: int,
+    is_mock: bool = False,
+) -> None:
+    if not payload or va < 0x1000:
+        return
+    for i, b in enumerate(payload):
+        ba_i = (va + i) & full_mask
+        state.ext_mem_bytes[ba_i] = b
+        if is_mock:
+            state.mock_mem_addrs.add(ba_i)
+        else:
+            state.mock_mem_addrs.discard(ba_i)
+    # Sync overlapping stack slots (both 4-byte and `word_size` granularities)
+    end_va = va + len(payload)
+    for gran in ({4, word_size}):
+        a_lo = va & ~(gran - 1)
+        a_hi = (end_va + gran - 1) & ~(gran - 1)
+        for slot_a in range(a_lo, a_hi, gran):
+            if _is_stack_addr(slot_a, state.regs_c, state.vsp_rf, state.stack_range):
+                if is_mock:
+                    state.mem_c[slot_a] = None
+                    state.mem_ast[slot_a] = semantics.SymMem(
+                        semantics.SymConst(slot_a, full_bits),
+                        (full_bits if gran == word_size else 32),
+                    )
+                    state.mem_sym.pop(slot_a, None)
+                    continue
+                existing = state.mem_c.get(slot_a)
+                buf = bytearray(
+                    int(existing).to_bytes(gran, "little", signed=False)
+                    if isinstance(existing, int)
+                    else b"\x00" * gran
+                )
+                complete = True
+                for k in range(gran):
+                    ba = slot_a + k
+                    if ba in state.ext_mem_bytes:
+                        buf[k] = state.ext_mem_bytes[ba]
+                    elif not isinstance(existing, int):
+                        complete = False
+                if complete and gran == word_size:
+                    val_w = int.from_bytes(buf, "little")
+                    state.mem_c[slot_a] = val_w
+                    state.mem_ast[slot_a] = semantics.SymConst(val_w, full_bits)
+                    state.mem_sym[slot_a] = f"0x{val_w:X}"
+                elif complete and gran == 4 and slot_a not in state.mem_c:
+                    val32 = int.from_bytes(buf, "little")
+                    state.mem_c[slot_a] = val32
+                    state.mem_ast[slot_a] = semantics.SymConst(val32, 32)
+                    state.mem_sym[slot_a] = f"0x{val32:X}"
+
+
+def _apply_ext_call_effect(
+    ec: dict[str, Any],
+    state: _VmExecState,
+    call_seq_box: list[int],
+    fmt_arg_fn: Any,
+    *,
+    full_bits: int,
+    full_mask: int,
+    word_size: int,
+) -> str:
+    call_seq_box[0] += 1
+    ret_nm = f"call_ret_{call_seq_box[0]}"
+    raw_args = list(ec.get("args") or [])[:8]
+    fmt_args = ", ".join(fmt_arg_fn(str(a)) for a in raw_args) if fmt_arg_fn is not None else ", ".join(str(a) for a in raw_args)
+    try:
+        ret_v = int(str(ec.get("return_value", "0")), 0) & full_mask
+    except ValueError:
+        ret_v = 0
+    state.regs_c["eax"] = None
+    state.regs_ast["eax"] = semantics.SymVar(ret_nm, full_bits)
+    state.regs_sym["eax"] = ret_nm
+    state.sym_conc_hints[ret_nm] = ret_v
+
+    if ec.get("last_error") is not None:
+        try:
+            state.last_error_val = int(str(ec["last_error"]), 0) & 0xFFFFFFFF
+        except ValueError:
+            pass
+
+    for mw in ec.get("mem_writes") or []:
+        if not isinstance(mw, dict) or not mw.get("bytes_hex"):
+            continue
+        try:
+            w_va = int(str(mw["va"]), 0) & full_mask
+            w_bytes = bytes.fromhex(str(mw["bytes_hex"]))
+        except ValueError:
+            continue
+        is_mock_ec = str(ec.get("mode") or "") == "mock"
+        _write_ext_mem_bytes_to_state(
+            state,
+            w_va,
+            w_bytes,
+            full_bits=full_bits,
+            full_mask=full_mask,
+            word_size=word_size,
+            is_mock=is_mock_ec,
+        )
+    return f"{ret_nm} = call {ec['api']}({fmt_args})"
 
 
 def _normalize_rva(val: int | str, eff_base: int, sample: core.SampleIdentity) -> int:
@@ -1418,6 +1549,10 @@ def _execute_single_handler(
     local_cache: dict[tuple[int, core.Arch], tuple[list[core.Block], semantics.LivenessResult, semantics.HandlerLiftResult]],
     forced_two_way_choice: int | None = None,
     profile: Any = None,
+    step_ext_calls: list[dict[str, Any]] | None = None,
+    call_seq_box: list[int] | None = None,
+    fmt_arg_fn: Any = None,
+    is_mid_trace_step: bool = False,
 ) -> tuple[VmInstruction | None, int | None, str | None, dict[str, Any]]:
     """Execute one handler starting at ``cur_rva`` and mutate ``state`` in place.
 
@@ -1498,6 +1633,45 @@ def _execute_single_handler(
                     in_table_rel_dispatch = True
 
         if mn == "call" and len(ops) == 1:
+            call_tgt: int | None = None
+            if "[" in ops[0]:
+                iat_a = semantics._conc_eval_addr(ops[0], state.regs_c, ins.rva, ins.size, eff_base, t_arch)
+                if isinstance(iat_a, int):
+                    ext_ptr = _read_ext_mem_int(state, iat_a, word_size)
+                    if ext_ptr is not None:
+                        call_tgt = ext_ptr
+                    else:
+                        iat_rva = _va_to_rva(iat_a, eff_base, sample)
+                        if iat_rva is not None:
+                            raw_p = image.read(iat_rva, word_size)
+                            if raw_p and len(raw_p) == word_size:
+                                call_tgt = int.from_bytes(raw_p, "little")
+            else:
+                call_tgt, _ = semantics._conc_read_reg(state.regs_c, ops[0], t_arch)
+                if call_tgt is None:
+                    call_tgt = semantics._parse_int_tok(ops[0])
+
+            is_in_image_call = isinstance(call_tgt, int) and _va_to_rva(call_tgt, eff_base, sample) is not None
+            if step_ext_calls and call_seq_box is not None and not is_in_image_call:
+                ec_inline = step_ext_calls.pop(0)
+                sp_v = state.regs_c.get("esp")
+                pop_b = int(ec_inline.get("stdcall_pop_bytes") or 0) if t_arch is core.Arch.X86 else 0
+                if isinstance(sp_v, int) and pop_b:
+                    new_sp = (sp_v + pop_b) & full_mask
+                    state.regs_c["esp"] = new_sp
+                    state.regs_ast["esp"] = semantics.SymConst(new_sp, full_bits)
+                stmt_c = _apply_ext_call_effect(
+                    ec_inline,
+                    state,
+                    call_seq_box,
+                    fmt_arg_fn,
+                    full_bits=full_bits,
+                    full_mask=full_mask,
+                    word_size=word_size,
+                )
+                folded_items.append(stmt_c)
+                continue
+
             sp_v = state.regs_c.get("esp")
             if isinstance(sp_v, int):
                 new_sp = (sp_v - word_size) & full_mask
@@ -1596,7 +1770,7 @@ def _execute_single_handler(
                 new_sp = (sp_v + word_size + extra) & full_mask
                 state.regs_c["esp"] = new_sp
                 state.regs_ast["esp"] = semantics.SymConst(new_sp, full_bits)
-            if h_arch == "VM_EXIT":
+            if h_arch == "VM_EXIT" and not is_mid_trace_step:
                 ret_reg = "rax" if t_arch is core.Arch.X64 else "eax"
                 ret_ast = state.regs_ast.get("eax")
                 if ret_ast is not None:
@@ -1795,10 +1969,19 @@ def _execute_single_handler(
                 if state.vsp_rf and state.vsp_rf in src.lower() and dst_rf == state.pcode_rf:
                     vip_loaded_from_vsp = True
 
+                if addr is None and state.sym_conc_hints and "fs:" not in src.lower() and "gs:" not in src.lower():
+                    hint_ptr = _eval_sym_addr(src, state, ins.rva, ins.size, eff_base, t_arch)
+                    cand_a = _eval_sym_with_env(hint_ptr, state.sym_conc_hints)
+                    if isinstance(cand_a, int) and cand_a >= 0x1000:
+                        addr = cand_a & full_mask
+
                 if "fs:" in src.lower() or "gs:" in src.lower():
-                    # Synthesize clean non-debugged TEB/PEB/TLS pointer reads (`fs:[0x18]`/`fs:[0x30]`/`gs:[0x60]`)
+                    # Synthesize clean non-debugged TEB/PEB/TLS pointer & LastErrorValue reads
                     src_l = src.lower()
-                    if "0x30" in src_l or "0x60" in src_l:
+                    if ("fs:" in src_l and "0x34" in src_l) or ("gs:" in src_l and "0x68" in src_l):
+                        val = state.last_error_val & ((1 << (w * 8)) - 1)
+                        ast_loaded = semantics.SymConst(val, w * 8)
+                    elif "0x30" in src_l or "0x60" in src_l:
                         val = 0x7FFDF000
                         ast_loaded = semantics.SymConst(val, full_bits)
                     elif "0x18" in src_l:
@@ -1816,8 +1999,12 @@ def _execute_single_handler(
                         raw_slot = state.mem_c.get(addr)
                         sym_loaded = state.mem_sym.get(addr)
                         slot_ast = state.mem_ast.get(addr)
+                        ext_stk_v = _read_ext_mem_int(state, addr, w) if raw_slot is None and slot_ast is None else None
                         if isinstance(raw_slot, int):
                             val = raw_slot & ((1 << (w * 8)) - 1)
+                            ast_loaded = semantics.SymConst(val, w * 8)
+                        elif ext_stk_v is not None:
+                            val = ext_stk_v
                             ast_loaded = semantics.SymConst(val, w * 8)
                         elif slot_ast is not None:
                             ast_loaded = _fit_sym_width(slot_ast, w * 8)
@@ -1831,12 +2018,21 @@ def _execute_single_handler(
                             tag = f"RD_VREG[{slot_key}" + (f" ({origin})]" if origin else "]")
                             vreg_ops.append(tag)
                     else:
-                        img_rva = _va_to_rva(addr, eff_base, sample)
-                        if img_rva is not None:
-                            raw_b = image.read(img_rva, w)
-                            if raw_b and len(raw_b) == w:
-                                val = int.from_bytes(raw_b, "little")
+                        if _is_mock_mem_range(state, addr, w):
+                            val = None
+                            ast_loaded = semantics.SymMem(semantics.SymConst(addr, full_bits), w * 8)
+                        else:
+                            ext_v = _read_ext_mem_int(state, addr, w)
+                            if ext_v is not None:
+                                val = ext_v
                                 ast_loaded = semantics.SymConst(val, w * 8)
+                            else:
+                                img_rva = _va_to_rva(addr, eff_base, sample)
+                                if img_rva is not None:
+                                    raw_b = image.read(img_rva, w)
+                                    if raw_b and len(raw_b) == w:
+                                        val = int.from_bytes(raw_b, "little")
+                                        ast_loaded = semantics.SymConst(val, w * 8)
                         if ast_loaded is None:
                             ast_loaded = semantics.SymMem(semantics.SymConst(addr, full_bits), w * 8)
                 else:
@@ -1910,8 +2106,30 @@ def _execute_single_handler(
                     elif step > 0 and isinstance(sv, int) and h_arch == "VPUSH_IMM":
                         immediates.append(f"0x{sv:X}")
                 elif "fs:" not in dst.lower() and "gs:" not in dst.lower():
+                    if addr is None and state.sym_conc_hints:
+                        cand_d = _eval_sym_with_env(_eval_sym_addr(dst, state, ins.rva, ins.size, eff_base, t_arch), state.sym_conc_hints)
+                        if isinstance(cand_d, int) and cand_d >= 0x1000:
+                            addr = cand_d & full_mask
+                    if isinstance(addr, int) and addr >= 0x1000:
+                        if isinstance(sv, int):
+                            _write_ext_mem_bytes_to_state(
+                                state,
+                                addr,
+                                (sv & ((1 << (w_d * 8)) - 1)).to_bytes(w_d, "little"),
+                                full_bits=full_bits,
+                                full_mask=full_mask,
+                                word_size=word_size,
+                                is_mock=False,
+                            )
+                        else:
+                            for k_m in range(w_d):
+                                ba_m = (addr + k_m) & full_mask
+                                state.ext_mem_bytes.pop(ba_m, None)
+                                state.mock_mem_addrs.add(ba_m)
                     ptr_ast = _eval_sym_addr(dst, state, ins.rva, ins.size, eff_base, t_arch)
                     folded_items.append(f"Mem{w_d * 8}[{ptr_ast.render()}] = {semantics.simplify_sym(ast_src).render()}")
+                elif isinstance(sv, int) and (("fs:" in dst.lower() and "0x34" in dst.lower()) or ("gs:" in dst.lower() and "0x68" in dst.lower())):
+                    state.last_error_val = sv & 0xFFFFFFFF
             else:
                 src_rf = core._root_fam(src.lower())
                 sv, s_bits = semantics._conc_read_reg(state.regs_c, src, t_arch)
@@ -1979,32 +2197,50 @@ def _execute_single_handler(
             rv_c: int | None = None
             if "[" in ops[0]:
                 w_cmp = 8 if "byte" in ops[0].lower() else (16 if "word" in ops[0].lower() and "dword" not in ops[0].lower() and "qword" not in ops[0].lower() else (32 if "dword" in ops[0].lower() else full_bits))
+                w_cmp_b = max(1, w_cmp // 8)
                 addr_l = semantics._conc_eval_addr(ops[0], state.regs_c, ins.rva, ins.size, eff_base, t_arch)
-                lv_c = state.mem_c.get(addr_l) if isinstance(addr_l, int) else None
-                la = state.mem_ast.get(addr_l) if isinstance(addr_l, int) else None
-                if la is None:
-                    la = (
-                        semantics.SymConst(lv_c, w_cmp)
-                        if isinstance(lv_c, int)
-                        else semantics.SymMem(_eval_sym_addr(ops[0], state, ins.rva, ins.size, eff_base, t_arch), w_cmp)
-                    )
+                if addr_l is None and state.sym_conc_hints:
+                    addr_l = _eval_sym_with_env(_eval_sym_addr(ops[0], state, ins.rva, ins.size, eff_base, t_arch), state.sym_conc_hints)
+                if isinstance(addr_l, int) and _is_mock_mem_range(state, addr_l, w_cmp_b):
+                    lv_c = None
+                    la = semantics.SymMem(semantics.SymConst(addr_l, full_bits), w_cmp)
                 else:
-                    la = _fit_sym_width(la, w_cmp)
+                    lv_c = state.mem_c.get(addr_l) if isinstance(addr_l, int) else None
+                    if lv_c is None and isinstance(addr_l, int):
+                        lv_c = _read_ext_mem_int(state, addr_l, w_cmp_b)
+                    la = state.mem_ast.get(addr_l) if isinstance(addr_l, int) else None
+                    if la is None:
+                        la = (
+                            semantics.SymConst(lv_c, w_cmp)
+                            if isinstance(lv_c, int)
+                            else semantics.SymMem(_eval_sym_addr(ops[0], state, ins.rva, ins.size, eff_base, t_arch), w_cmp)
+                        )
+                    else:
+                        la = _fit_sym_width(la, w_cmp)
             else:
                 lv_c, _ = semantics._conc_read_reg(state.regs_c, ops[0], t_arch)
                 la = _read_op_ast(ops[0], state, t_arch)
             if "[" in ops[1]:
+                w_r_b = max(1, la.bits // 8) if la is not None else 4
                 addr_r = semantics._conc_eval_addr(ops[1], state.regs_c, ins.rva, ins.size, eff_base, t_arch)
-                rv_c = state.mem_c.get(addr_r) if isinstance(addr_r, int) else None
-                ra = state.mem_ast.get(addr_r) if isinstance(addr_r, int) else None
-                if la is not None and ra is None:
-                    ra = (
-                        semantics.SymConst(rv_c, la.bits)
-                        if isinstance(rv_c, int)
-                        else semantics.SymMem(_eval_sym_addr(ops[1], state, ins.rva, ins.size, eff_base, t_arch), la.bits)
-                    )
-                elif ra is not None:
-                    ra = _fit_sym_width(ra, la.bits)
+                if addr_r is None and state.sym_conc_hints:
+                    addr_r = _eval_sym_with_env(_eval_sym_addr(ops[1], state, ins.rva, ins.size, eff_base, t_arch), state.sym_conc_hints)
+                if isinstance(addr_r, int) and la is not None and _is_mock_mem_range(state, addr_r, w_r_b):
+                    rv_c = None
+                    ra = semantics.SymMem(semantics.SymConst(addr_r, full_bits), la.bits)
+                else:
+                    rv_c = state.mem_c.get(addr_r) if isinstance(addr_r, int) else None
+                    if rv_c is None and isinstance(addr_r, int) and la is not None:
+                        rv_c = _read_ext_mem_int(state, addr_r, w_r_b)
+                    ra = state.mem_ast.get(addr_r) if isinstance(addr_r, int) else None
+                    if la is not None and ra is None:
+                        ra = (
+                            semantics.SymConst(rv_c, la.bits)
+                            if isinstance(rv_c, int)
+                            else semantics.SymMem(_eval_sym_addr(ops[1], state, ins.rva, ins.size, eff_base, t_arch), la.bits)
+                        )
+                    elif ra is not None:
+                        ra = _fit_sym_width(ra, la.bits)
             else:
                 rv_c, _ = semantics._conc_read_reg(state.regs_c, ops[1], t_arch)
                 if rv_c is None:
@@ -2021,7 +2257,7 @@ def _execute_single_handler(
                 state.cf_val = None
                 state.cf_ast = _sym_borrow_sub(la, ra, la.bits)
             comb = _cap_sym_expr(semantics.SymBin("-" if mn == "cmp" else "&", la, ra, la.bits))
-            if not (isinstance(la, semantics.SymConst) and isinstance(ra, semantics.SymConst)) and not in_table_rel_dispatch:
+            if not in_table_rel_dispatch:
                 state.last_symbolic_alu = comb
                 state.last_flag_info = _make_flag_info(mn, la, ra, comb, la.bits)
         elif mn in ("add", "sub", "xor", "and", "or", "rol", "ror", "shl", "sal", "shr", "sar") and len(ops) == 2:
@@ -2135,6 +2371,12 @@ def _execute_single_handler(
                         rv = state.mem_c.get(addr_r)
                         ra_m = state.mem_ast.get(addr_r)
                         ra = _fit_sym_width(ra_m, l_bits) if ra_m is not None else (semantics.SymConst(rv, l_bits) if isinstance(rv, int) else semantics.SymVar(f"STACK_0x{addr_r:X}", l_bits))
+                    elif isinstance(addr_r, int) and _is_mock_mem_range(state, addr_r, w_r):
+                        rv = None
+                        ra = semantics.SymMem(semantics.SymConst(addr_r, full_bits), l_bits)
+                    elif isinstance(addr_r, int) and (ext_vr := _read_ext_mem_int(state, addr_r, w_r)) is not None:
+                        rv = ext_vr
+                        ra = semantics.SymConst(ext_vr, l_bits)
                     elif allow_table_rel and isinstance(addr_r, int) and (img_rva_r := _va_to_rva(addr_r, eff_base, sample)) is not None:
                         # Support VMP 3.8–3.11+ `add ebx, dword ptr [ebx + edx*4]` (vtTableRel!)
                         raw_br = image.read(img_rva_r, w_r)
@@ -2582,7 +2824,7 @@ def _execute_single_handler(
         consumed = 0
 
     next_rva = _va_to_rva(next_va, eff_base, sample) if isinstance(next_va, int) else None
-    folded_str = "; ".join(folded_items) if step > 0 and folded_items else None
+    folded_str = "; ".join(folded_items) if (step > 0 or h_arch != "VM_ENTER") and folded_items else None
 
     vm_ins = VmInstruction(
         step=step,
@@ -3476,6 +3718,8 @@ def replay_guided_trace(
                     state.mem_ast[addr_i] = semantics.SymConst(val_i, full_bits)
 
         pre_snap = state.clone()
+        pending_exts = list(ts.get("ext_calls") or [])
+        call_seq_box = [call_seq]
         vm_ins, next_rva, term_reason, b_meta = _execute_single_handler(
             cur_rva=cur_rva,
             step=idx,
@@ -3490,7 +3734,12 @@ def replay_guided_trace(
             vreg_initial_map=vreg_initial_map,
             local_cache=local_cache,
             profile=_prof,
+            step_ext_calls=pending_exts,
+            call_seq_box=call_seq_box,
+            fmt_arg_fn=_fmt_arg_tok,
+            is_mid_trace_step=(idx + 1 < len(trace_steps)),
         )
+        call_seq = call_seq_box[0]
 
         if vm_ins is None:
             break
@@ -3501,14 +3750,20 @@ def replay_guided_trace(
         if vm_ins.folded_ir:
             step_stmts.extend(p.strip() for p in vm_ins.folded_ir.split(";") if p.strip())
 
-        # 2. Inject external API and VMT trap calls captured during this step with fresh symbolic return values!
-        for ec in ts.get("ext_calls") or []:
-            call_seq += 1
-            fmt_args = ", ".join(_fmt_arg_tok(str(a)) for a in (ec.get("args") or [])[:4])
-            ret_nm = f"call_ret_{call_seq}"
-            step_stmts.append(f"{ret_nm} = call {ec['api']}({fmt_args})")
-            state.regs_c["eax"] = None
-            state.regs_ast["eax"] = semantics.SymVar(ret_nm, full_bits)
+        # 2. Inject any remaining external API (e.g. `VM_EXIT -> API -> VM_ENTER` sandwich) and VMT trap calls!
+        for ec in pending_exts:
+            step_stmts.append(
+                _apply_ext_call_effect(
+                    ec,
+                    state,
+                    call_seq_box,
+                    _fmt_arg_tok,
+                    full_bits=full_bits,
+                    full_mask=full_mask,
+                    word_size=word_size,
+                )
+            )
+        call_seq = call_seq_box[0]
 
         for vc in ts.get("vmt_calls") or []:
             call_seq += 1

@@ -861,6 +861,7 @@ def cmd_emulate(args) -> int:
         max_paths=args.max_paths,
         max_insns_per_path=args.max_insns,
         max_branch_depth=getattr(args, "max_branch_depth", 4),
+        api_mocks=getattr(args, "api_mocks", None),
     )
     if rep.get("error"):
         print(f"error: {rep['error']}")
@@ -903,6 +904,7 @@ def cmd_decompile(args) -> int:
         explore_branches=not args.no_explore,
         out_c_path=args.out_c,
         out_pe_path=args.out_pe,
+        api_mocks=getattr(args, "api_mocks", None),
     )
     print(f"sample       : {rep['sample']} ({rep['arch']})  decompiled={rep['decompiled_count']}")
     if rep.get("devirt_pe"):
@@ -914,6 +916,44 @@ def cmd_decompile(args) -> int:
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+        print(f"\nwrote {out_p}")
+    return 0
+
+
+def cmd_deobfuscate(args) -> int:
+    from . import mutation as mut_mod
+
+    rep = mut_mod.deobfuscate_mutated_function(
+        args.pe,
+        args.at,
+        image_path=args.image,
+        lab_dir=args.lab,
+        func_name=args.name,
+        max_insns=args.max_insns,
+        max_blocks=args.max_blocks,
+    )
+    fn_info = rep.get("function") or {}
+    st = rep.get("deobfuscation_stats") or {}
+    print(f"function     : {fn_info.get('name')} @ {fn_info.get('entry_rva')} ({fn_info.get('arch')})  fidelity={rep.get('fidelity')}")
+    print(
+        f"instructions : raw={st.get('raw_insns')} -> live={st.get('surviving_insns')} -> ssa_ir={st.get('optimized_ir_insns')}  "
+        f"reduction={st.get('reduction_ratio', 0.0) * 100:.1f}%"
+    )
+    print(
+        f"cfg_folding  : jmps={st.get('jmp_chains_folded')}  trampolines={st.get('trampolines_folded')}  "
+        f"opaque_preds={st.get('opaque_branches_folded')}  stubs={st.get('stubs_penetrated')}"
+    )
+    print("\n" + rep["pseudo_c"].rstrip())
+    if getattr(args, "out_c", None):
+        out_cp = Path(args.out_c)
+        out_cp.parent.mkdir(parents=True, exist_ok=True)
+        out_cp.write_text(rep["pseudo_c"], encoding="utf-8")
+        print(f"\nwrote {out_cp}")
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        clean_rep = {k: v for k, v in rep.items() if not k.startswith("_")}
+        out_p.write_text(json.dumps(clean_rep, indent=2), encoding="utf-8")
         print(f"\nwrote {out_p}")
     return 0
 
@@ -1257,6 +1297,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--key", default=None, help="explicit pushed_key hex/int when --at is a VM_ENTER hub")
     sp.add_argument("--minidump", default=None, help="optional Windows .dmp Minidump file for real stack/heap/TEB")
     sp.add_argument("--context", default=None, help="optional JSON context snapshot file")
+    sp.add_argument("--api-mocks", default=None, help="optional JSON file or inline JSON for deterministic offline API mock replay")
     sp.add_argument("--no-explore", action="store_true", help="run single concrete seed path only")
     sp.add_argument("--no-force", action="store_true", help="disable VJCC predicate forcing on crypto barriers")
     sp.add_argument("--max-paths", type=int, default=8, help="max concolic/forced paths to explore")
@@ -1270,14 +1311,26 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--at", default=None, help="comma-separated callsite or VM_ENTER RVAs/VAs")
     sp.add_argument("--key", default=None, help="explicit pushed_key when single --at is a VM_ENTER hub")
     sp.add_argument("--top-triage", type=int, default=0, help="automatically decompile top K VM entrypoints from triage")
-    sp.add_argument("--mode", choices=("auto", "emulate", "static"), default="auto", help="frontend extraction mode")
+    sp.add_argument("--mode", choices=("auto", "emulate", "static", "mutation"), default="auto", help="frontend extraction mode")
     sp.add_argument("--minidump", default=None, help="optional Windows .dmp Minidump file")
     sp.add_argument("--context", default=None, help="optional JSON context snapshot file")
+    sp.add_argument("--api-mocks", default=None, help="optional JSON file or inline JSON for deterministic offline API mock replay")
     sp.add_argument("--no-explore", action="store_true", help="disable multi-branch concolic exploration")
     sp.add_argument("--out-c", default=None, help="output path for combined Pseudo-C (.c) file")
     sp.add_argument("--out-pe", default=None, help="output path for standalone .devirt PE (ready for IDA/Ghidra F5)")
     sp.add_argument("--out", default=None, help="optional JSON report output file")
     sp.set_defaults(func=cmd_decompile)
+
+    sp = sub.add_parser("deobfuscate", help="read-only CFG/SSA deobfuscator & Pseudo-C lifter for mutated native/hybrid functions (v1.17)")
+    common(sp)
+    sp.add_argument("--at", required=True, help="target mutated native/hybrid function RVA or VA")
+    sp.add_argument("--lab", default=None, help="optional directory containing modules.json and DLLs")
+    sp.add_argument("--name", default=None, help="optional symbol name for emitted Pseudo-C function")
+    sp.add_argument("--max-insns", type=int, default=800, help="maximum instructions to decode across CFG blocks (default: 800)")
+    sp.add_argument("--max-blocks", type=int, default=128, help="maximum basic blocks to recover (default: 128)")
+    sp.add_argument("--out-c", default=None, help="optional output path for deobfuscated Pseudo-C (.c) file")
+    sp.add_argument("--out", default=None, help="optional JSON report output file")
+    sp.set_defaults(func=cmd_deobfuscate)
 
     sp = sub.add_parser("snapshot-script", help="generate Frida or WinDbg context-capture script for target VM gates (v1.2)")
     common(sp)

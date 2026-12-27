@@ -1031,7 +1031,7 @@ def decompile_vm_function(
     image_path: str | Path | None = None,
     at_rva: int | str = 0,
     pushed_key: int | str | None = None,
-    mode: str = "auto",  # "auto" | "emulate" | "static"
+    mode: str = "auto",  # "auto" | "emulate" | "static" | "mutation"
     minidump_path: str | Path | bytes | None = None,
     context_data: dict[str, Any] | str | Path | None = None,
     explore_branches: bool = True,
@@ -1039,6 +1039,7 @@ def decompile_vm_function(
     l4_fallback: bool = True,
     ctx: core.AnalysisContext | None = None,
     lab_dir: str | Path | None = None,
+    api_mocks: dict[str, Any] | list[dict[str, Any]] | str | Path | None = None,
 ) -> dict[str, Any]:
     """End-to-end single-function devirtualization, SSA optimization, Pseudo-C & native recompilation.
 
@@ -1052,6 +1053,47 @@ def decompile_vm_function(
 
     t_front0 = time.perf_counter()
     m_low = mode.lower().strip()
+    if m_low == "mutation":
+        from . import mutation
+
+        mut_rep = mutation.deobfuscate_mutated_function(
+            pe_path,
+            at_rva=at_rva,
+            image_path=image_path,
+            lab_dir=lab_dir,
+            ctx=ctx,
+        )
+        frontend_ms = round((time.perf_counter() - t_front0) * 1000.0, 2)
+        vir_fn = mut_rep["_vir_fn"]
+        pseudo_c = mut_rep["pseudo_c"]
+        t_cg0 = time.perf_counter()
+        native_info = compile_vir_to_native(vir_fn, func_va=ctx.sample.base + 0x100000)
+        codegen_ms = round((time.perf_counter() - t_cg0) * 1000.0, 2)
+        return {
+            "function": vir_fn.to_dict(),
+            "pseudo_c": pseudo_c,
+            "native_recompilation": {k: v for k, v in native_info.items() if not k.startswith("_")},
+            "frontend_mode": "mutation_ssa",
+            "fidelity": mut_rep["fidelity"],
+            "cleaned_blocks": mut_rep["cleaned_blocks"],
+            "deobfuscation_stats": mut_rep["deobfuscation_stats"],
+            "frontend_telemetry": {
+                "frontend_ms": frontend_ms,
+                "optimize_ms": mut_rep.get("optimize_ms", 0.0),
+                "codegen_ms": codegen_ms,
+                "paths_explored": len(mut_rep["cleaned_blocks"]),
+                "stop_summary": {"mutation_cfg": len(mut_rep["cleaned_blocks"])},
+                "path_runs": [],
+                "syscalls": [],
+                "seh_events": [],
+                "external_calls": (mut_rep.get("external_calls") or [])[:16],
+                "vm_calls": (mut_rep.get("vm_calls") or [])[:16],
+                "deobfuscation_stats": mut_rep["deobfuscation_stats"],
+            },
+            "_vir_fn": vir_fn,
+            "_machine_bytes": native_info["_raw_bytes"],
+        }
+
     use_emu = (
         m_low == "emulate"
         or (m_low == "auto" and emulate.unicorn_available() and (minidump_path is not None or context_data is not None))
@@ -1067,8 +1109,46 @@ def decompile_vm_function(
             solve_constraints=explore_branches,
             ctx=ctx,
         )
-        # In `auto` mode, if static CFG was incomplete (`unresolved_dynamic_branch` or loop budget) and Unicorn is available, upgrade to `emulate_vm_function`!
-        if m_low == "auto" and not front_rep.get("is_complete") and emulate.unicorn_available():
+        # In `auto` mode, detect non-VM native/mutated functions (`missing_pushed_key` or
+        # `unresolved_entry_dispatch` with 0 decoded VM handlers and no VM_ENTER/trampoline/key)
+        # and route directly to the read-only mutation SSA deobfuscator!
+        if m_low == "auto" and not front_rep.get("is_complete") and pushed_key is None:
+            stop_sum = front_rep.get("stop_summary") or {}
+            vbs = front_rep.get("virtual_blocks") or []
+            decoded_vm_steps = sum(int(vb.get("steps_decoded") or len(vb.get("instructions") or ())) for vb in vbs)
+            only_non_vm_stops = bool(stop_sum) and set(stop_sum.keys()) <= {
+                "missing_pushed_key",
+                "unresolved_entry_dispatch",
+            }
+            if decoded_vm_steps == 0 and only_non_vm_stops:
+                norm_at_chk = devirt._normalize_rva(at_rva, ctx.effective_base, ctx.sample)
+                vm_enter_rvas = {ve.enter_rva for ve in ctx.vm_enters}
+                cs_chk, _ent_chk, key_chk, _tr_chk, _arch_chk = devirt._resolve_target_rva_and_key(
+                    ctx.image, ctx.sample, ctx.effective_base, norm_at_chk, None, ctx.vm_enters
+                )
+                if norm_at_chk not in vm_enter_rvas and cs_chk is None and key_chk is None:
+                    return decompile_vm_function(
+                        pe_path,
+                        image_path=image_path,
+                        at_rva=at_rva,
+                        pushed_key=None,
+                        mode="mutation",
+                        minidump_path=minidump_path,
+                        context_data=context_data,
+                        explore_branches=explore_branches,
+                        force_predicates=force_predicates,
+                        l4_fallback=False,
+                        ctx=ctx,
+                        lab_dir=lab_dir,
+                    )
+
+        # In `auto` mode, if static CFG was incomplete (`unresolved_dynamic_branch` or loop budget)
+        # or `api_mocks` were supplied and Unicorn is available, upgrade to `emulate_vm_function`!
+        if (
+            m_low == "auto"
+            and (not front_rep.get("is_complete") or api_mocks is not None)
+            and emulate.unicorn_available()
+        ):
             front_rep = emulate.emulate_vm_function(
                 pe_path,
                 image_path=image_path,
@@ -1080,6 +1160,7 @@ def decompile_vm_function(
                 force_predicates=force_predicates,
                 ctx=ctx,
                 lab_dir=lab_dir,
+                api_mocks=api_mocks,
             )
     else:
         front_rep = emulate.emulate_vm_function(
@@ -1093,6 +1174,7 @@ def decompile_vm_function(
             force_predicates=force_predicates,
             ctx=ctx,
             lab_dir=lab_dir,
+            api_mocks=api_mocks,
         )
     frontend_ms = round((time.perf_counter() - t_front0) * 1000.0, 2)
 
@@ -1267,6 +1349,7 @@ def decompile_batch(
     ctx: core.AnalysisContext | None = None,
     lab_dir: str | Path | None = None,
     triage_rep: dict[str, Any] | None = None,
+    api_mocks: dict[str, Any] | list[dict[str, Any]] | str | Path | None = None,
 ) -> dict[str, Any]:
     """Decompile one or more virtualized functions (explicit ``at_rvas`` or ``top_triage_k``)
     and optionally write combined Pseudo-C (``out_c_path``) and a ``.devirt`` PE (``out_pe_path``)."""
@@ -1320,12 +1403,15 @@ def decompile_batch(
             force_predicates=force_predicates,
             ctx=ctx,
             lab_dir=lab_dir,
+            api_mocks=api_mocks,
         )
         v_fn: optimizer.VirFunction = d_item.pop("_vir_fn")
         m_bytes: bytes = d_item.pop("_machine_bytes")
         items_out.append(d_item)
         c_chunks.append(d_item["pseudo_c"])
-        pe_pairs.append((v_fn, m_bytes))
+        # Read-only guard: never embed or trampoline-patch non-VM `mutation_ssa` functions into a `.devirt` PE!
+        if d_item.get("frontend_mode") != "mutation_ssa":
+            pe_pairs.append((v_fn, m_bytes))
 
     combined_c = "\n".join(c_chunks)
     if out_c_path:
@@ -1334,7 +1420,7 @@ def decompile_batch(
         cp.write_text(combined_c, encoding="utf-8")
 
     devirt_pe_info: dict[str, Any] | None = None
-    if out_pe_path:
+    if out_pe_path and pe_pairs:
         devirt_pe_info = build_devirt_pe(pe_path, pe_pairs, out_pe_path, image_path=image_path, ctx=ctx)
 
     return {

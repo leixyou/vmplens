@@ -39,7 +39,7 @@ import re
 import struct
 from typing import Any
 
-from . import core, devirt, namer, semantics
+from . import api_models, core, devirt, namer, semantics
 
 
 # ---------------------------------------------------------------------------
@@ -963,9 +963,12 @@ def _run_unicorn_path(
     enter_rva: int | None = None,
     handler_cache: dict[tuple[int, core.Arch], tuple[list[core.Block], semantics.LivenessResult, semantics.HandlerLiftResult]] | None = None,
     force_vjcc_steps: tuple[tuple[int, int], ...] = (),
+    api_mocks: Any = None,
 ) -> _SingleRunResult:
     import unicorn as uc
     import unicorn.x86_const as x86
+
+    mock_session = api_models.ApiMockRegistry.from_any(api_mocks)
 
     force_map: dict[int, int] = {}
     if force_vjcc_at_step is not None:
@@ -1008,6 +1011,13 @@ def _run_unicorn_path(
         if sb:
             _ensure_mapped(eff_base + sec.va, len(sb))
             u.mem_write(eff_base + sec.va, sb)
+
+    # Bind unrelocated disk-PE IAT slots to synthetic external stub VAs & harvest PE import symbol map
+    iat_va_to_symbol, iat_patches = api_models.scan_pe_iat_symbols(image, sample, eff_base)
+    pack_ptr = "<Q" if is_64 else "<I"
+    for patch_va, stub_target_va in iat_patches.items():
+        if _align_down(patch_va) in mapped_pages:
+            u.mem_write(patch_va, struct.pack(pack_ptr, stub_target_va))
 
     # Also map extra regions if `RegionSetImage`
     if isinstance(image, core.RegionSetImage):
@@ -1159,6 +1169,7 @@ def _run_unicorn_path(
 
     # 5. Mount Minidump / Context Snapshot if supplied (filtering WOW64 high pages & protecting traps!)
     teb32_active = TEB32_VA
+    teb64_active = TEB64_VA
     has_real_mdmp_stack = False
     if minidump_ctx is not None:
         safe_ranges = _filter_minidump_ranges_for_sandbox(minidump_ctx.memory_ranges, is_64=is_64)
@@ -1171,6 +1182,7 @@ def _run_unicorn_path(
         if minidump_ctx.teb_va:
             if is_64:
                 if _align_down(minidump_ctx.teb_va) in mapped_pages:
+                    teb64_active = minidump_ctx.teb_va
                     u.reg_write(x86.UC_X86_REG_GS_BASE, minidump_ctx.teb_va)
                     try:
                         peb_ptr = struct.unpack("<Q", bytes(u.mem_read(minidump_ctx.teb_va + 0x60, 8)))[0]
@@ -1560,6 +1572,16 @@ def _run_unicorn_path(
         if hi < max_va:
             uc_inst.hook_add(uc.UC_HOOK_CODE, _on_code_dispatch, None, hi, max_va)
 
+    protected_api_ranges = (
+        (SENTINEL_RET_VA, SENTINEL_RET_VA + 0x1000),
+        (SYNTH_VMT_TABLE_VA, SYNTH_VMT_STUBS_VA + 0x1000),
+        (GDT_VA, GDT_VA + 0x1000),
+    )
+    heap_alloc_sizes: dict[int, int] = {}
+    _DEALLOC_APIS = frozenset({
+        "free", "heapfree", "rtlfreeheap", "virtualfree", "localfree", "globalfree", "globalunlock",
+    })
+
     def _make_persistent_api_hook(api_addr: int, api_lbl: str, short_fn: str, pop_extra: int) -> Any:
         def _on_api_call(mu_h: Any, _pc: int, _sz: int, _ud: Any) -> None:
             sp_v = mu_h.reg_read(sp_reg)
@@ -1568,40 +1590,137 @@ def _run_unicorn_path(
                 raw_r = bytes(mu_h.mem_read(sp_v, word_size))
                 ret_addr = struct.unpack("<Q" if is_64 else "<I", raw_r)[0]
 
-            if is_64:
-                args_snap = [
-                    f"0x{mu_h.reg_read(r_id):X}"
-                    for r_id in (x86.UC_X86_REG_RCX, x86.UC_X86_REG_RDX, x86.UC_X86_REG_R8, x86.UC_X86_REG_R9)
-                ]
-            else:
-                args_snap = []
-                if _is_range_mapped(mapped_pages, sp_v + 4, 16):
-                    for a_i in range(4):
-                        av = struct.unpack("<I", bytes(mu_h.mem_read(sp_v + 4 + a_i * 4, 4)))[0]
-                        args_snap.append(f"0x{av:X}")
+            api_env = api_models.ApiExecutionEnv(
+                mu_h,
+                is_64=is_64,
+                sp_va=sp_v,
+                teb_va=teb64_active if is_64 else teb32_active,
+                ensure_mapped=_ensure_mapped,
+                mapped_pages=mapped_pages,
+                demand_pages=demand_pages,
+                demand_limit=DEMAND_HEAP_LIMIT,
+                protected_ranges=protected_api_ranges,
+            )
 
-            if short_fn in _ALLOCATOR_APIS:
-                ret_val = synth_heap_cursor[0]
-                synth_heap_cursor[0] += 0x2000
-                _ensure_mapped(ret_val, 0x2000)
-            elif short_fn == "getprocessheap":
-                ret_val = FAKE_HEAP_VA
-            elif short_fn in _ZERO_RET_APIS:
-                ret_val = 0
-            else:
-                ret_val = 1
+            # Priority 1: Explicit offline `api_mocks` (TTD/JSON FIFO queue or default spec)
+            outcome = mock_session.try_apply(api_lbl, api_addr, api_env)
 
-            ec_entry = {
+            # Priority 2: Built-in `api_models` CRT/Win32 SimProcedures & Heap/VM Allocators
+            if outcome is None:
+                outcome = api_models.emulate_semantic_api(api_lbl, api_env)
+
+            if outcome is None and short_fn in _ALLOCATOR_APIS:
+                arity_a = api_models.get_api_arity(api_lbl, default=4)
+                a_vals = api_env.read_args(arity_a)
+                req_sz = 0x2000
+                old_ptr = 0
+                if short_fn == "malloc" and len(a_vals) >= 1:
+                    req_sz = a_vals[0]
+                elif short_fn == "calloc" and len(a_vals) >= 2:
+                    req_sz = a_vals[0] * a_vals[1]
+                elif short_fn == "realloc" and len(a_vals) >= 2:
+                    old_ptr, req_sz = a_vals[0], a_vals[1]
+                elif short_fn in ("heapalloc", "rtlallocateheap") and len(a_vals) >= 3:
+                    req_sz = a_vals[2]
+                elif short_fn in ("heaprealloc", "rtlreallocateheap") and len(a_vals) >= 4:
+                    old_ptr, req_sz = a_vals[2], a_vals[3]
+                elif short_fn == "virtualalloc" and len(a_vals) >= 2:
+                    req_sz = a_vals[1]
+                elif short_fn in ("localalloc", "globalalloc") and len(a_vals) >= 2:
+                    req_sz = a_vals[1]
+                alloc_span = _align_up(min(max(0x1000, int(req_sz)), 0x40000))
+                ret_ptr = synth_heap_cursor[0]
+                synth_heap_cursor[0] += alloc_span + 0x1000
+                _ensure_mapped(ret_ptr, alloc_span)
+                heap_alloc_sizes[ret_ptr] = min(max(1, int(req_sz)), alloc_span)
+                if old_ptr >= 0x10000 and old_ptr in heap_alloc_sizes:
+                    copy_n = min(heap_alloc_sizes[old_ptr], heap_alloc_sizes[ret_ptr])
+                    prev_b = api_env.read_bytes(old_ptr, copy_n)
+                    if prev_b:
+                        api_env.write_bytes(ret_ptr, prev_b)
+                outcome = api_models.ApiCallOutcome(
+                    handled=True,
+                    mode="semantic_model",
+                    api_name=api_lbl,
+                    return_value=ret_ptr,
+                    args=a_vals,
+                    summary=f"{short_fn}(size={req_sz}) -> 0x{ret_ptr:X}",
+                    mem_writes=list(api_env.mem_writes),
+                )
+            elif outcome is None and short_fn in _DEALLOC_APIS:
+                arity_d = api_models.get_api_arity(api_lbl, default=1)
+                d_vals = api_env.read_args(arity_d)
+                ret_d = 0 if short_fn == "free" else 1
+                outcome = api_models.ApiCallOutcome(
+                    handled=True,
+                    mode="semantic_model",
+                    api_name=api_lbl,
+                    return_value=ret_d,
+                    args=d_vals,
+                    summary=f"{short_fn}() -> {ret_d}",
+                )
+            elif outcome is None and short_fn == "getprocessheap":
+                outcome = api_models.ApiCallOutcome(
+                    handled=True,
+                    mode="semantic_model",
+                    api_name=api_lbl,
+                    return_value=FAKE_HEAP_VA,
+                    args=[],
+                    summary=f"GetProcessHeap() -> 0x{FAKE_HEAP_VA:X}",
+                )
+
+            # Priority 3: Safe default stub fallback
+            if outcome is not None and outcome.handled:
+                ret_val = outcome.return_value & full_mask
+                eff_api = outcome.api_name or api_lbl
+                call_mode = outcome.mode
+                args_snap = [f"0x{av:X}" for av in outcome.args]
+                eff_pop = pop_extra if (is_64 or outcome.stdcall_pop_bytes is None) else int(outcome.stdcall_pop_bytes)
+                if not is_64 and eff_pop != pop_extra:
+                    adj_sp = (sp_v + (eff_pop - pop_extra)) & full_mask
+                    if _is_range_mapped(mapped_pages, adj_sp, 4):
+                        mu_h.mem_write(adj_sp, struct.pack("<I", ret_addr & 0xFFFFFFFF))
+                        mu_h.reg_write(sp_reg, adj_sp)
+                summary_txt = outcome.summary
+                last_err = outcome.last_error
+                mem_writes_out = outcome.mem_writes
+            else:
+                arity_def = api_models.get_api_arity(api_lbl, default=4)
+                args_snap = [f"0x{av:X}" for av in api_env.read_args(arity_def)]
+                ret_val = 0 if short_fn in _ZERO_RET_APIS else 1
+                eff_api = api_lbl
+                call_mode = "default_stub"
+                eff_pop = pop_extra
+                summary_txt = ""
+                last_err = None
+                mem_writes_out = []
+
+            ec_entry: dict[str, Any] = {
                 "index": len(external_calls),
                 "target_va": f"0x{api_addr:X}",
-                "api": api_lbl,
+                "api": eff_api,
+                "mode": call_mode,
                 "args": args_snap,
                 "return_value": f"0x{ret_val:X}",
-                "stdcall_pop_bytes": pop_extra,
+                "stdcall_pop_bytes": eff_pop,
                 "return_to_va": f"0x{ret_addr:X}",
             }
+            if summary_txt:
+                ec_entry["summary"] = summary_txt
+            if last_err is not None:
+                ec_entry["last_error"] = last_err
+            if mem_writes_out:
+                ec_entry["mem_writes"] = mem_writes_out
+
             external_calls.append(ec_entry)
-            state_box["active_interior_ranges"] = ()
+            ret_in_interior = False
+            if eff_base <= ret_addr < eff_base + sample.size_of_image:
+                ret_rva = ret_addr - eff_base
+                ret_in_interior = (ret_rva != eff_enter_rva) and any(
+                    lo <= ret_rva < hi for lo, hi in state_box["active_interior_ranges"]
+                )
+            if not ret_in_interior:
+                state_box["active_interior_ranges"] = ()
             if trace_records:
                 trace_records[-1].setdefault("ext_calls", []).append(ec_entry)
             mu_h.reg_write(x86.UC_X86_REG_RAX if is_64 else x86.UC_X86_REG_EAX, ret_val & full_mask)
@@ -1625,7 +1744,10 @@ def _run_unicorn_path(
             # Watchdog check: if we recently executed an undefined-flag instruction and jumped into unmapped garbage!
             if state_box["undef_flag_grace"] > 0:
                 verd_chk = authority.lookup(address, memory_image=image, sample=sample)
-                if verd_chk.kind in (namer.SymbolKind.NO_SYMBOL, namer.SymbolKind.OUT_OF_IMAGE):
+                if (
+                    verd_chk.kind in (namer.SymbolKind.NO_SYMBOL, namer.SymbolKind.OUT_OF_IMAGE)
+                    and address not in iat_va_to_symbol
+                ):
                     hz = state_box["last_undef_flag_rva"]
                     state_box["stop_reason"] = f"anti_emulation_flag_divergence_suspected@0x{hz:X}"
                     state_box["divergence_alert"] = {
@@ -1640,9 +1762,14 @@ def _run_unicorn_path(
             # `_install_api_dispatch_hooks()` BEFORE `emu_start` — a `hook_add()` issued from inside this
             # FETCH_UNMAPPED callback would land after unicorn 2.1's per-TB hook check and never fire.)
             verd = authority.lookup(address, memory_image=image, sample=sample)
-            api_lbl = verd.name or f"ext_0x{address:X}"
-            short_fn = api_lbl.split("!")[-1].lower().split("@")[0].lstrip("_")
-            pop_extra = 0 if is_64 else _STDCALL_ARG_BYTES.get(short_fn, 0)
+            api_lbl = verd.name or iat_va_to_symbol.get(address) or f"ext_0x{address:X}"
+            api_lbl = mock_session.resolve_symbol_override(address, api_lbl)
+            short_fn = api_models.normalize_api_name(api_lbl)
+            mock_pop = mock_session.get_stdcall_pop_override(api_lbl, address, is_64=is_64)
+            if mock_pop is not None:
+                pop_extra = 0 if is_64 else mock_pop
+            else:
+                pop_extra = api_models.get_stdcall_pop_bytes(api_lbl, is_64=is_64, fallback_table=_STDCALL_ARG_BYTES)
 
             _ensure_mapped(address, 8)
             stub_ret = b"\xc3" if (is_64 or pop_extra == 0) else (b"\xc2" + struct.pack("<H", pop_extra))
@@ -1866,13 +1993,24 @@ def _run_unicorn_path(
         if SYNTH_VMT_STUBS_VA <= address < SYNTH_VMT_STUBS_VA + 0x200:
             slot_off = address - SYNTH_VMT_STUBS_VA
             this_v = mu.reg_read(x86.UC_X86_REG_RCX if is_64 else x86.UC_X86_REG_ECX)
+            sp_vmt = mu.reg_read(sp_reg)
+            vmt_ret_va = 0
+            if _is_range_mapped(mapped_pages, sp_vmt, word_size):
+                vmt_ret_va = struct.unpack("<Q" if is_64 else "<I", bytes(mu.mem_read(sp_vmt, word_size)))[0]
             vc_entry = {
                 "index": len(vmt_calls),
                 "this_ptr": f"0x{this_v:X}",
                 "slot_offset": f"0x{slot_off:X}",
             }
             vmt_calls.append(vc_entry)
-            state_box["active_interior_ranges"] = ()
+            vmt_in_interior = False
+            if eff_base <= vmt_ret_va < eff_base + sample.size_of_image:
+                vmt_ret_rva = vmt_ret_va - eff_base
+                vmt_in_interior = (vmt_ret_rva != eff_enter_rva) and any(
+                    lo <= vmt_ret_rva < hi for lo, hi in state_box["active_interior_ranges"]
+                )
+            if not vmt_in_interior:
+                state_box["active_interior_ranges"] = ()
             if trace_records:
                 trace_records[-1].setdefault("vmt_calls", []).append(vc_entry)
             mu.reg_write(x86.UC_X86_REG_RAX if is_64 else x86.UC_X86_REG_EAX, 1)
@@ -2709,6 +2847,7 @@ def emulate_vm_function(
     lab_dir: str | Path | None = None,
     ctx: core.AnalysisContext | None = None,
     max_branch_depth: int = 4,
+    api_mocks: dict[str, Any] | list[dict[str, Any]] | str | Path | None = None,
 ) -> dict[str, Any]:
     """Run controlled ``Unicorn + Z3`` concolic micro-emulation on a virtualized function."""
     if not unicorn_available():
@@ -2739,6 +2878,7 @@ def emulate_vm_function(
 
     mdmp_ctx = load_minidump_context(minidump_path) if minidump_path is not None else None
     base_reg_ov, base_mem_ov = _parse_json_context(context_data) if context_data is not None else ({}, {})
+    base_api_mocks = api_models.ApiMockRegistry.from_any(api_mocks)
     shared_h_cache: dict[tuple[int, core.Arch], tuple[list[core.Block], semantics.LivenessResult, semantics.HandlerLiftResult]] = {}
 
     static_cfg = devirt.trace_bytecode_cfg(
@@ -2842,6 +2982,7 @@ def emulate_vm_function(
             max_insns=max_insns_per_path,
             enter_rva=enter_rva,
             handler_cache=shared_h_cache,
+            api_mocks=base_api_mocks.clone(),
         )
 
         all_ext_calls.extend(res.external_calls)
@@ -2991,17 +3132,18 @@ def emulate_vm_function(
 
                         if ex_in:
                             rn, mn = _apply_model_to_overrides(ex_in, r_ov, m_ov, t_arch)
-                            scheduled_targets.add(tgt_sig)
-                            work.append((
-                                f"z3_d{nxt_depth}_{br_tag}_{raw_st}",
-                                rn,
-                                mn,
-                                (),
-                                nxt_depth,
-                                tgt_sig,
-                                fb_tuple if force_predicates else None,
-                            ))
-                            queued_this = True
+                            if rn != r_ov or mn != m_ov:
+                                scheduled_targets.add(tgt_sig)
+                                work.append((
+                                    f"z3_d{nxt_depth}_{br_tag}_{raw_st}",
+                                    rn,
+                                    mn,
+                                    (),
+                                    nxt_depth,
+                                    tgt_sig,
+                                    fb_tuple if force_predicates else None,
+                                ))
+                                queued_this = True
 
                     if not queued_this and force_predicates and fb_tuple is not None and force_chain_cand is not None:
                         if force_chain_cand not in scheduled_force_chains:

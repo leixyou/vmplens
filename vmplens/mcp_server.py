@@ -947,12 +947,15 @@ def vmp_emulate(
     max_paths: int = 8,
     max_insns_per_path: int = 250_000,
     max_branch_depth: int = 4,
+    api_mocks: dict[str, Any] | list[dict[str, Any]] | str | None = None,
 ) -> dict[str, Any]:
-    """Hardened ``Unicorn + Z3`` concolic VM micro-emulator for deep path/register/API analysis (v1.16).
+    """Hardened ``Unicorn + Z3`` concolic VM micro-emulator for deep path/register/API analysis (v1.17).
 
     Use this when a VMProtect virtualized function needs multi-depth recursive branch exploration
-    (``max_branch_depth``), ``VJCC`` Predicate Forcing across cryptographic/check barriers, or exact
-    register/API trace inspection (and use ``vmp_decompile`` when you want structured Pseudo-C directly).
+    (``max_branch_depth``), built-in CRT/Win32 memory/string/conversion SimProcedures (``api_models``),
+    deterministic offline TTD/JSON API mock replay (``api_mocks``), ``VJCC`` Predicate Forcing across
+    cryptographic/check barriers, or exact register/API trace inspection (and use ``vmp_decompile``
+    when you want structured Pseudo-C directly).
 
     Automatically discovers companion ``modules.json`` (``lab_dir``) and ``context.dmp``
     (``minidump_path``) alongside ``image_path`` when omitted—works immediately without requiring
@@ -980,6 +983,7 @@ def vmp_emulate(
         lab_dir=eff_lab,
         ctx=ctx,
         max_branch_depth=max_branch_depth,
+        api_mocks=api_mocks,
     )
     if isinstance(rep, dict):
         rep["resolved_lab_dir"] = eff_lab
@@ -1002,18 +1006,24 @@ def vmp_decompile(
     explore_branches: bool = True,
     out_c_path: str | None = None,
     out_pe_path: str | None = None,
+    api_mocks: dict[str, Any] | list[dict[str, Any]] | str | None = None,
 ) -> dict[str, Any]:
     """PRIMARY AI tool to decompile VMProtect-virtualized functions (``VM_ENTER`` / ``VM_BRIDGE``)
-    into readable structured Pseudo-C and resolved Win32/DLL external API calls (typically 1–5s).
+    and mutated native/hybrid functions into readable structured Pseudo-C and resolved Win32/DLL
+    external API calls (typically 1–5s).
 
     Call this IMMEDIATELY whenever disassembly or triage hits an important virtualized callsite
-    instead of treating the VM as an opaque black box!
-      - Pass a single callsite RVA via ``at_rva="0x4250B6"`` (or multiple via ``at_rvas=[...]``).
+    or heavily mutated function instead of treating it as an opaque black box!
+      - Pass a single RVA via ``at_rva="0x4250B6"`` (or multiple via ``at_rvas=[...]``).
+      - ``mode`` supports ``"auto"`` (default; automatically falls back to read-only ``"mutation"``
+        CFG/SSA deobfuscation when ``at_rva`` is a non-``VM_ENTER`` native/mutated function),
+        ``"emulate"``, ``"static"``, or ``"mutation"`` (read-only trampoline/stub/junk/MBA/opaque-predicate
+        deobfuscation of mutated x86/x64 functions).
       - Works immediately WITHOUT prior Frida context capture: runs hardened ``Unicorn + Z3``
-        concolic emulation (with ``VJCC`` Predicate Forcing) + 6-pass SSA deobfuscation, and
-        automatically mounts companion ``modules.json`` (``lab_dir``) and ``context.dmp``
-        (``minidump_path``) alongside ``image_path`` when omitted.
-      - Optionally pass ``out_pe_path`` to emit a standalone ``.devirt`` PE for IDA/Ghidra F5.
+        concolic emulation (with CRT/Win32 ``api_models``, optional ``api_mocks``, and ``VJCC``
+        Predicate Forcing) + 6-pass SSA deobfuscation, and automatically mounts companion
+        ``modules.json`` (``lab_dir``) and ``context.dmp`` (``minidump_path``) alongside ``image_path``.
+      - Optionally pass ``out_pe_path`` to emit a standalone ``.devirt`` PE for virtualized targets.
     """
     top_triage_k = _clamp_int(top_triage_k, 0, 50, 0)
     ctx, err = _get_cached_context_checked(pe_path, image_path)
@@ -1045,6 +1055,7 @@ def vmp_decompile(
         out_pe_path=out_pe_path,
         lab_dir=eff_lab,
         ctx=ctx,
+        api_mocks=api_mocks,
     )
     if isinstance(rep, dict):
         rep["resolved_lab_dir"] = eff_lab
